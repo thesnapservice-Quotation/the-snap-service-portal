@@ -99,9 +99,12 @@ export function useTasks() {
       }
       const cloudTasks = await apiFetchTasks(targetWs);
       if (Array.isArray(cloudTasks)) {
-        storage.setAllTasks(cloudTasks);
+        storage.setWorkspaceTasks(targetWs, cloudTasks);
         const filtered = cloudTasks.filter(isTaskAccessible);
         setTasks(filtered);
+      } else {
+        const local = storage.getTasks();
+        setTasks(local.filter(isTaskAccessible));
       }
     } catch (e) {
       console.error('Error syncing tasks with cloud:', e);

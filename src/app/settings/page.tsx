@@ -324,6 +324,7 @@ export default function SettingsPage() {
       name: editUserName,
       email: editUserEmail,
       phone: editUserPhone,
+      role: editUserRole,
     });
 
     if (!res.success) {
@@ -332,12 +333,8 @@ export default function SettingsPage() {
       return;
     }
 
-    if (editUserRole !== editModalUser.role) {
-      await updateUserRole(editModalUser.id, editUserRole);
-    }
-
     setEditUserLoading(false);
-    setEditUserSuccess(`✓ Account details updated successfully!`);
+    setEditUserSuccess(`✓ ${res.message}`);
     setTimeout(() => {
       setEditModalUser(null);
       setEditUserSuccess('');
@@ -2324,7 +2321,9 @@ export default function SettingsPage() {
                 setNewUserName('');
                 setNewUserEmail('');
                 setNewUserPass('');
-                setTimeout(() => setSaveSuccessMsg(''), 3000);
+                setTimeout(() => setSaveSuccessMsg(''), 5000);
+              } else {
+                alert(res.message);
               }
             }}
             className="bg-white rounded-xl p-5 border border-slate-200 shadow-sm space-y-3"

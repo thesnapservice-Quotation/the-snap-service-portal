@@ -32,10 +32,13 @@ export function useExpenses() {
 
       const cloud = await apiFetchExpenses(activeWorkspace);
       if (Array.isArray(cloud)) {
-        storage.setAllExpenses(cloud);
+        storage.setWorkspaceExpenses(activeWorkspace, cloud);
         setExpenses(cloud);
       } else {
-        const local = storage.getExpenses();
+        const local = storage.getExpenses().filter((e) => {
+          const eWs = e.workspaceId || 'ws_user-super-admin';
+          return eWs === activeWorkspace;
+        });
         setExpenses(local);
       }
     } catch (e) {
@@ -57,11 +60,13 @@ export function useExpenses() {
 
     window.addEventListener('snap_expenses_updated', handleLocalUpdate);
     window.addEventListener('storage', handleLocalUpdate);
+    window.addEventListener('snap_user_switched', handleLocalUpdate);
     window.addEventListener('focus', handleLocalUpdate);
 
     return () => {
       window.removeEventListener('snap_expenses_updated', handleLocalUpdate);
       window.removeEventListener('storage', handleLocalUpdate);
+      window.removeEventListener('snap_user_switched', handleLocalUpdate);
       window.removeEventListener('focus', handleLocalUpdate);
     };
   }, [refreshExpenses]);

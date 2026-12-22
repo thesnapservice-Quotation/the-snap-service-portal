@@ -24,9 +24,11 @@ export async function GET() {
   let supabaseRawError = null;
   let rawRowsCount = 0;
 
-  // Direct Supabase Ping
+  // Direct Supabase Ping (bounded with 9s timeout)
   if (supabaseUrl && supabaseKey) {
     try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 9000);
       const pingRes = await fetch(`${supabaseUrl}/rest/v1/quotations?select=id`, {
         headers: {
           'apikey': supabaseKey,
@@ -34,7 +36,8 @@ export async function GET() {
           'Content-Type': 'application/json',
         },
         cache: 'no-store',
-      });
+        signal: controller.signal,
+      }).finally(() => clearTimeout(timer));
       supabaseHttpStatus = pingRes.status;
       if (pingRes.ok) {
         const data = await pingRes.json();
@@ -47,11 +50,13 @@ export async function GET() {
     }
   }
 
-  try {
-    const list = await getQuotationsFromDb();
-    quotationsCount = list.length;
-  } catch (e: any) {
-    console.error('getQuotationsFromDb error', e);
+  if (supabaseHttpStatus === 200) {
+    try {
+      const list = await getQuotationsFromDb();
+      quotationsCount = list.length;
+    } catch (e: any) {
+      console.error('getQuotationsFromDb error', e);
+    }
   }
 
   return NextResponse.json({

@@ -109,37 +109,33 @@ export function useQuotations() {
             return dbQ;
           });
           const sorted = sortQuotationsByNumber(merged);
-          storage.setAllQuotations(sorted);
+          storage.setWorkspaceQuotations(targetWs, sorted);
           return sorted;
         });
       } else {
         const local = storage.getQuotations();
         const filtered = local.filter((q) => matchesWorkspace(q, targetWs));
-        if (filtered.length > 0) {
-          const processedLocal = filtered.map((q) => {
-            if (isQuotationExpired(q)) {
-              return {
-                ...q,
-                previousStatus: q.status !== 'trash' ? q.status : (q.previousStatus || 'sent'),
-                status: 'trash' as QuotationStatus,
-                isDeleted: true,
-                autoExpired: true,
-                autoExpiredReason: 'Event date arrived/passed without client confirmation',
-                deletedAt: q.deletedAt || new Date().toISOString(),
-              };
-            }
-            return q;
-          });
-          setAllQuotations(sortQuotationsByNumber(processedLocal));
-        }
+        const processedLocal = filtered.map((q) => {
+          if (isQuotationExpired(q)) {
+            return {
+              ...q,
+              previousStatus: q.status !== 'trash' ? q.status : (q.previousStatus || 'sent'),
+              status: 'trash' as QuotationStatus,
+              isDeleted: true,
+              autoExpired: true,
+              autoExpiredReason: 'Event date arrived/passed without client confirmation',
+              deletedAt: q.deletedAt || new Date().toISOString(),
+            };
+          }
+          return q;
+        });
+        setAllQuotations(sortQuotationsByNumber(processedLocal));
       }
     } catch {
       // Keep existing state or local fallback on network error
       const local = storage.getQuotations();
       const filtered = local.filter((q) => matchesWorkspace(q, targetWs));
-      if (filtered.length > 0) {
-        setAllQuotations(sortQuotationsByNumber(filtered));
-      }
+      setAllQuotations(sortQuotationsByNumber(filtered));
     } finally {
       isInitialMount.current = false;
       setLoading(false);
@@ -155,6 +151,18 @@ export function useQuotations() {
       refreshQuotations(true);
     };
 
+    const handleUserSwitch = () => {
+      const user = storage.getCurrentUser();
+      if (!user || !user.id) {
+        setAllQuotations([]);
+        return;
+      }
+      const targetWs = resolveUserWs(user);
+      const local = storage.getQuotations().filter((q) => matchesWorkspace(q, targetWs));
+      setAllQuotations(sortQuotationsByNumber(local));
+      refreshQuotations(false);
+    };
+
     // Safe visibility-aware sync: Only refresh when tab is visible
     const interval = setInterval(() => {
       if (typeof document !== 'undefined' && document.visibilityState === 'visible' && !isSavingRef.current) {
@@ -165,6 +173,7 @@ export function useQuotations() {
     if (typeof window !== 'undefined') {
       window.addEventListener('storage', handleUpdate);
       window.addEventListener('snap_quotation_updated', handleUpdate);
+      window.addEventListener('snap_user_switched', handleUserSwitch);
       window.addEventListener('focus', handleUpdate);
     }
 
@@ -173,6 +182,7 @@ export function useQuotations() {
       if (typeof window !== 'undefined') {
         window.removeEventListener('storage', handleUpdate);
         window.removeEventListener('snap_quotation_updated', handleUpdate);
+        window.removeEventListener('snap_user_switched', handleUserSwitch);
         window.removeEventListener('focus', handleUpdate);
       }
     };
@@ -193,7 +203,7 @@ export function useQuotations() {
       const quotationWithWs: Quotation = {
         ...quotation,
         workspaceId: quotation.workspaceId || targetWs,
-        userId: authorId,
+        userId: quotation.userId || authorId,
         createdByUserId: quotation.createdByUserId || authorId,
         updatedByUserId: authorId,
         status: finalStatus,

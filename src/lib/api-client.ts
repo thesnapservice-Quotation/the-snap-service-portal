@@ -5,10 +5,26 @@ import { Quotation, StudioExpense } from './types';
  * Enforces strict conditional ETag support (HTTP 304) to eliminate bandwidth & egress.
  */
 
-let lastQuotationsEtag: string | null = null;
-let lastQuotationsData: Quotation[] = [];
+const CLIENT_FETCH_TIMEOUT_MS = 15000;
 
-export async function apiFetchQuotations(workspaceId?: string): Promise<Quotation[]> {
+async function clientFetchWithTimeout(input: RequestInfo | URL, init?: RequestInit, timeoutMs = CLIENT_FETCH_TIMEOUT_MS): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(input, {
+      ...init,
+      signal: controller.signal,
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+const quotationsCacheMap = new Map<string, { etag: string | null; data: Quotation[] }>();
+
+export async function apiFetchQuotations(workspaceId?: string): Promise<Quotation[] | null> {
+  const cacheKey = workspaceId || '__all__';
+  const entry = quotationsCacheMap.get(cacheKey);
   try {
     const timestamp = Date.now();
     const url = workspaceId
@@ -19,33 +35,32 @@ export async function apiFetchQuotations(workspaceId?: string): Promise<Quotatio
       'Content-Type': 'application/json',
       'Cache-Control': 'no-cache',
     };
-    if (lastQuotationsEtag) {
-      headers['If-None-Match'] = lastQuotationsEtag;
+    if (entry?.etag) {
+      headers['If-None-Match'] = entry.etag;
     }
 
-    const res = await fetch(url, {
+    const res = await clientFetchWithTimeout(url, {
       cache: 'no-cache',
       headers,
     });
 
-    if (res.status === 304) {
+    if (res.status === 304 && entry) {
       // 304 Not Modified: 0 payload bytes transferred
-      return lastQuotationsData;
+      return entry.data;
     }
 
     if (res.ok) {
       const etag = res.headers.get('ETag');
-      if (etag) lastQuotationsEtag = etag;
       const data = await res.json();
       if (data && Array.isArray(data.quotations)) {
-        lastQuotationsData = data.quotations;
+        quotationsCacheMap.set(cacheKey, { etag, data: data.quotations });
         return data.quotations;
       }
     }
   } catch (e) {
     console.error('API Fetch Quotations Error:', e);
   }
-  return lastQuotationsData.length > 0 ? lastQuotationsData : [];
+  return null;
 }
 
 export async function apiFetchQuotationById(id: string): Promise<Quotation | null> {
@@ -63,7 +78,7 @@ export async function apiFetchQuotationById(id: string): Promise<Quotation | nul
       },
     });
     if (res.ok) {
-      lastQuotationsEtag = null;
+      quotationsCacheMap.clear();
       const data = await res.json();
       if (data && data.quotation) {
         return data.quotation;
@@ -89,7 +104,7 @@ export async function apiFetchPublicQuotation(date: string, quotationNumber: str
       },
     });
     if (res.ok) {
-      lastQuotationsEtag = null;
+      quotationsCacheMap.clear();
       const data = await res.json();
       if (data && data.quotation) {
         return data.quotation;
@@ -103,7 +118,7 @@ export async function apiFetchPublicQuotation(date: string, quotationNumber: str
 
 export async function apiSaveQuotation(quotation: Quotation): Promise<Quotation> {
   try {
-    const res = await fetch('/api/quotations', {
+    const res = await clientFetchWithTimeout('/api/quotations', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -112,19 +127,10 @@ export async function apiSaveQuotation(quotation: Quotation): Promise<Quotation>
       body: JSON.stringify(quotation),
     });
     if (res.ok) {
-      lastQuotationsEtag = null;
+      quotationsCacheMap.clear();
       const data = await res.json();
       if (data && data.quotation) {
-        const saved = data.quotation as Quotation;
-        const idx = lastQuotationsData.findIndex(
-          (q) => q.id?.toLowerCase() === saved.id?.toLowerCase() || (q.quotationNumber && q.quotationNumber.toLowerCase() === saved.quotationNumber?.toLowerCase())
-        );
-        if (idx >= 0) {
-          lastQuotationsData[idx] = saved;
-        } else {
-          lastQuotationsData.unshift(saved);
-        }
-        return saved;
+        return data.quotation as Quotation;
       }
     }
   } catch (e) {
@@ -135,10 +141,13 @@ export async function apiSaveQuotation(quotation: Quotation): Promise<Quotation>
 
 export async function apiDeleteQuotation(id: string): Promise<boolean> {
   try {
-    const res = await fetch(`/api/quotations/${encodeURIComponent(id)}`, {
+    const res = await clientFetchWithTimeout(`/api/quotations/${encodeURIComponent(id)}`, {
       method: 'DELETE',
       headers: { 'Cache-Control': 'no-cache' },
     });
+    if (res.ok) {
+      quotationsCacheMap.clear();
+    }
     return res.ok;
   } catch (e) {
     console.error('API Delete Quotation Error:', e);
@@ -246,10 +255,10 @@ export async function apiSaveServices(services: Service[], workspaceId?: string)
 
 import { UserAccount } from './types';
 
-export async function apiFetchUsers(): Promise<UserAccount[]> {
+export async function apiFetchUsers(): Promise<UserAccount[] | null> {
   try {
     const timestamp = Date.now();
-    const res = await fetch(`/api/users?_t=${timestamp}`, {
+    const res = await clientFetchWithTimeout(`/api/users?_t=${timestamp}`, {
       cache: 'no-store',
       headers: {
         'Content-Type': 'application/json',
@@ -266,12 +275,12 @@ export async function apiFetchUsers(): Promise<UserAccount[]> {
   } catch (e) {
     console.error('API Fetch Users Error:', e);
   }
-  return [];
+  return null;
 }
 
-export async function apiSaveUser(user: UserAccount): Promise<UserAccount> {
+export async function apiSaveUserWithStatus(user: UserAccount): Promise<{ user: UserAccount; synced: boolean }> {
   try {
-    const res = await fetch('/api/users', {
+    const res = await clientFetchWithTimeout('/api/users', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -282,18 +291,23 @@ export async function apiSaveUser(user: UserAccount): Promise<UserAccount> {
     if (res.ok) {
       const data = await res.json();
       if (data && data.user) {
-        return data.user;
+        return { user: data.user, synced: true };
       }
     }
   } catch (e) {
     console.error('API Save User Error:', e);
   }
-  return user;
+  return { user, synced: false };
 }
 
-export async function apiDeleteUser(userId: string): Promise<UserAccount[]> {
+export async function apiSaveUser(user: UserAccount): Promise<UserAccount> {
+  const res = await apiSaveUserWithStatus(user);
+  return res.user;
+}
+
+export async function apiDeleteUser(userId: string): Promise<UserAccount[] | null> {
   try {
-    const res = await fetch(`/api/users?id=${encodeURIComponent(userId)}`, {
+    const res = await clientFetchWithTimeout(`/api/users?id=${encodeURIComponent(userId)}`, {
       method: 'DELETE',
       headers: {
         'Content-Type': 'application/json',
@@ -308,15 +322,16 @@ export async function apiDeleteUser(userId: string): Promise<UserAccount[]> {
   } catch (e) {
     console.error('API Delete User Error:', e);
   }
-  return [];
+  return null;
 }
 
 import { TaskItem } from './types';
 
-let lastTasksEtag: string | null = null;
-let lastTasksData: TaskItem[] = [];
+const tasksCacheMap = new Map<string, { etag: string | null; data: TaskItem[] }>();
 
-export async function apiFetchTasks(workspaceId?: string): Promise<TaskItem[]> {
+export async function apiFetchTasks(workspaceId?: string): Promise<TaskItem[] | null> {
+  const cacheKey = workspaceId || '__all__';
+  const entry = tasksCacheMap.get(cacheKey);
   try {
     const url = workspaceId
       ? `/api/tasks?workspaceId=${encodeURIComponent(workspaceId)}`
@@ -325,37 +340,36 @@ export async function apiFetchTasks(workspaceId?: string): Promise<TaskItem[]> {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
     };
-    if (lastTasksEtag) {
-      headers['If-None-Match'] = lastTasksEtag;
+    if (entry?.etag) {
+      headers['If-None-Match'] = entry.etag;
     }
 
-    const res = await fetch(url, {
+    const res = await clientFetchWithTimeout(url, {
       cache: 'no-cache',
       headers,
     });
 
-    if (res.status === 304) {
-      return lastTasksData;
+    if (res.status === 304 && entry) {
+      return entry.data;
     }
 
     if (res.ok) {
       const etag = res.headers.get('ETag');
-      if (etag) lastTasksEtag = etag;
       const data = await res.json();
       if (data && Array.isArray(data.tasks)) {
-        lastTasksData = data.tasks;
+        tasksCacheMap.set(cacheKey, { etag, data: data.tasks });
         return data.tasks as TaskItem[];
       }
     }
   } catch (e) {
     console.error('API Fetch Tasks Error:', e);
   }
-  return lastTasksData.length > 0 ? lastTasksData : [];
+  return null;
 }
 
 export async function apiSaveTask(task: TaskItem): Promise<TaskItem> {
   try {
-    const res = await fetch('/api/tasks', {
+    const res = await clientFetchWithTimeout('/api/tasks', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -364,7 +378,7 @@ export async function apiSaveTask(task: TaskItem): Promise<TaskItem> {
       body: JSON.stringify(task),
     });
     if (res.ok) {
-      lastTasksEtag = null;
+      tasksCacheMap.clear();
       const data = await res.json();
       if (data && data.task) {
         return data.task;
@@ -378,12 +392,12 @@ export async function apiSaveTask(task: TaskItem): Promise<TaskItem> {
 
 export async function apiDeleteTask(id: string): Promise<boolean> {
   try {
-    const res = await fetch(`/api/tasks?id=${encodeURIComponent(id)}`, {
+    const res = await clientFetchWithTimeout(`/api/tasks?id=${encodeURIComponent(id)}`, {
       method: 'DELETE',
       headers: { 'Cache-Control': 'no-cache' },
     });
     if (res.ok) {
-      lastTasksEtag = null;
+      tasksCacheMap.clear();
     }
     return res.ok;
   } catch (e) {
@@ -396,10 +410,11 @@ export async function apiDeleteTask(id: string): Promise<boolean> {
 // Studio Expenses & Team Advances API
 // ----------------------------------------------------
 
-let lastExpensesEtag: string | null = null;
-let lastExpensesData: StudioExpense[] = [];
+const expensesCacheMap = new Map<string, { etag: string | null; data: StudioExpense[] }>();
 
-export async function apiFetchExpenses(workspaceId?: string): Promise<StudioExpense[]> {
+export async function apiFetchExpenses(workspaceId?: string): Promise<StudioExpense[] | null> {
+  const cacheKey = workspaceId || '__all__';
+  const entry = expensesCacheMap.get(cacheKey);
   try {
     const url = workspaceId
       ? `/api/expenses?workspaceId=${encodeURIComponent(workspaceId)}`
@@ -408,37 +423,36 @@ export async function apiFetchExpenses(workspaceId?: string): Promise<StudioExpe
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
     };
-    if (lastExpensesEtag) {
-      headers['If-None-Match'] = lastExpensesEtag;
+    if (entry?.etag) {
+      headers['If-None-Match'] = entry.etag;
     }
 
-    const res = await fetch(url, {
+    const res = await clientFetchWithTimeout(url, {
       cache: 'no-cache',
       headers,
     });
 
-    if (res.status === 304) {
-      return lastExpensesData;
+    if (res.status === 304 && entry) {
+      return entry.data;
     }
 
     if (res.ok) {
       const etag = res.headers.get('ETag');
-      if (etag) lastExpensesEtag = etag;
       const data = await res.json();
       if (data && Array.isArray(data.expenses)) {
-        lastExpensesData = data.expenses;
+        expensesCacheMap.set(cacheKey, { etag, data: data.expenses });
         return data.expenses as StudioExpense[];
       }
     }
   } catch (e) {
     console.error('API Fetch Expenses Error:', e);
   }
-  return lastExpensesData.length > 0 ? lastExpensesData : [];
+  return null;
 }
 
 export async function apiSaveExpense(expense: StudioExpense): Promise<StudioExpense> {
   try {
-    const res = await fetch('/api/expenses', {
+    const res = await clientFetchWithTimeout('/api/expenses', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -447,7 +461,7 @@ export async function apiSaveExpense(expense: StudioExpense): Promise<StudioExpe
       body: JSON.stringify(expense),
     });
     if (res.ok) {
-      lastExpensesEtag = null;
+      expensesCacheMap.clear();
       const data = await res.json();
       if (data && data.expense) {
         return data.expense;
@@ -464,12 +478,12 @@ export async function apiDeleteExpense(id: string, workspaceId?: string): Promis
     const url = workspaceId
       ? `/api/expenses?id=${encodeURIComponent(id)}&workspaceId=${encodeURIComponent(workspaceId)}`
       : `/api/expenses?id=${encodeURIComponent(id)}`;
-    const res = await fetch(url, {
+    const res = await clientFetchWithTimeout(url, {
       method: 'DELETE',
       headers: { 'Cache-Control': 'no-cache' },
     });
     if (res.ok) {
-      lastExpensesEtag = null;
+      expensesCacheMap.clear();
     }
     return res.ok;
   } catch (e) {

@@ -12,26 +12,33 @@ export default function LoginPage() {
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting) return;
     setErrorMsg('');
     setSuccessMsg('');
+    setIsSubmitting(true);
 
-    const res = await login(email, password);
-    if (res.success) {
-      setSuccessMsg(res.message);
-      setTimeout(() => {
-        if (res.user?.role === 'task_manager') {
-          router.push('/tasks');
-        } else {
-          router.push('/');
-        }
-      }, 500);
-    } else {
-      setErrorMsg(res.message);
+    try {
+      const res = await login(email, password);
+      if (res.success) {
+        setSuccessMsg(res.message);
+        setTimeout(() => {
+          if (res.user?.role === 'task_manager') {
+            router.push('/tasks');
+          } else {
+            router.push('/');
+          }
+        }, 500);
+      } else {
+        setErrorMsg(res.message);
+      }
+    } finally {
+      setIsSubmitting(false);
     }
   };
 
@@ -107,9 +114,11 @@ export default function LoginPage() {
 
           <button
             type="submit"
-            className="w-full py-3 rounded-xl bg-gradient-to-r from-[#0D4F4F] to-[#093A3A] text-[#D4AF37] font-serif font-bold text-sm tracking-wider uppercase shadow-lg hover:brightness-110 transition-all flex items-center justify-center gap-2 cursor-pointer"
+            disabled={isSubmitting}
+            className="w-full py-3 rounded-xl bg-gradient-to-r from-[#0D4F4F] to-[#093A3A] text-[#D4AF37] font-serif font-bold text-sm tracking-wider uppercase shadow-lg hover:brightness-110 transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
           >
-            <Lock className="w-4 h-4 text-[#D4AF37]" /> Sign In to Studio
+            <Lock className="w-4 h-4 text-[#D4AF37]" />
+            <span>{isSubmitting ? 'Verifying Studio Access...' : 'Sign In to Studio'}</span>
           </button>
         </form>
 

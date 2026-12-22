@@ -5,7 +5,7 @@ import { useRouter } from 'next/navigation';
 import { UserAccount, UserRole } from '@/lib/types';
 import { storage } from '@/lib/storage';
 import { hashPassword, verifyPassword, generateSecureId } from '@/lib/crypto';
-import { apiFetchUsers, apiSaveUser, apiDeleteUser } from '@/lib/api-client';
+import { apiFetchUsers, apiSaveUserWithStatus, apiDeleteUser } from '@/lib/api-client';
 
 export function useAuth() {
   const router = useRouter();
@@ -38,11 +38,20 @@ export function useAuth() {
         setUsers(allUsers);
         
         // If current user was updated (e.g. approved by admin), update current session
+        // IMPORTANT: Always preserve originalAdminId during Super Admin impersonation!
         if (user) {
           const freshCurrent = allUsers.find((u) => u.id === user.id);
           if (freshCurrent) {
-            storage.setCurrentUser(freshCurrent);
-            setCurrentUser(freshCurrent);
+            const syncedSession: UserAccount = {
+              ...freshCurrent,
+              workspaceId:
+                freshCurrent.role === 'super_admin' || freshCurrent.id === 'user-super-admin'
+                  ? 'ws_user-super-admin'
+                  : (freshCurrent.workspaceId || `ws_${freshCurrent.id}`),
+              ...(user.originalAdminId ? { originalAdminId: user.originalAdminId } : {}),
+            };
+            storage.setCurrentUser(syncedSession);
+            setCurrentUser(syncedSession);
           }
         }
       }
@@ -51,54 +60,90 @@ export function useAuth() {
     }
   }, []);
 
-  // Fetch latest users on mount
+  // Fetch latest users on mount and sync across components when switching accounts
   useEffect(() => {
     refreshAuth();
+
+    const handleUserSwitch = () => {
+      setCurrentUser(storage.getCurrentUser());
+      setUsers(storage.getUsers());
+    };
+
+    if (typeof window !== 'undefined') {
+      window.addEventListener('snap_user_switched', handleUserSwitch);
+      window.addEventListener('storage', handleUserSwitch);
+    }
+    return () => {
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('snap_user_switched', handleUserSwitch);
+        window.removeEventListener('storage', handleUserSwitch);
+      }
+    };
   }, [refreshAuth]);
 
   const login = async (email: string, pass: string): Promise<{ success: boolean; message: string; user?: UserAccount }> => {
-    // 1. First ensure latest users from cloud are loaded
+    // 1. First try syncing latest users from cloud
     let allUsers = storage.getUsers();
+    let cloudOffline = false;
     try {
       const cloudUsers = await apiFetchUsers();
       if (Array.isArray(cloudUsers) && cloudUsers.length > 0) {
-        cloudUsers.forEach((u) => storage.saveUser(u));
+        const deletedIds = storage.getDeletedUserIds();
+        cloudUsers
+          .filter((u) => u && u.id && !deletedIds.has(u.id.trim().toLowerCase()))
+          .forEach((u) => storage.saveUser(u));
         allUsers = storage.getUsers();
         setUsers(allUsers);
+      } else if (cloudUsers === null) {
+        cloudOffline = true;
       }
-    } catch {}
+    } catch {
+      cloudOffline = true;
+    }
 
     const cleanEmail = (email || '').trim().toLowerCase();
 
-    const match = allUsers.find((u) => {
-      const uEmail = (u.email || '').trim().toLowerCase();
-      if (uEmail === cleanEmail) return true;
-
-      // Handle common studio email domain variations (.com vs .pk vs thesnapservice.com)
-      if (u.role === 'super_admin') {
-        const isSuperAdminAlias =
-          cleanEmail === 'admin@snapservice.com' ||
-          cleanEmail === 'admin@snapservice.pk' ||
-          cleanEmail === 'admin@thesnapservice.com' ||
-          cleanEmail === 'zunair@snapservice.com' ||
-          cleanEmail === 'zunair@snapservice.pk' ||
-          cleanEmail === 'zunair@thesnapservice.com';
-        return isSuperAdminAlias;
-      }
-
-      if (u.id === 'user-staff-1' || uEmail.startsWith('staff@')) {
-        const isStaffAlias =
-          cleanEmail === 'staff@snapservice.com' ||
-          cleanEmail === 'staff@snapservice.pk' ||
-          cleanEmail === 'staff@thesnapservice.com';
-        return isStaffAlias;
-      }
-
-      return false;
-    });
+    // Exact email match FIRST across all accounts so newly created users never hijack aliases
+    let match = allUsers.find((u) => (u.email || '').trim().toLowerCase() === cleanEmail);
 
     if (!match) {
-      return { success: false, message: 'Invalid email address.' };
+      const isSuperAdminAlias = [
+        'admin@snapservice.com',
+        'admin@snapservice.pk',
+        'admin@thesnapservice.com',
+        'zunair@snapservice.com',
+        'zunair@snapservice.pk',
+        'zunair@thesnapservice.com',
+      ].includes(cleanEmail);
+
+      if (isSuperAdminAlias) {
+        match =
+          allUsers.find((u) => u.id === 'user-super-admin') ||
+          allUsers.find((u) => u.role === 'super_admin');
+      }
+    }
+
+    if (!match) {
+      const isStaffAlias = [
+        'staff@snapservice.com',
+        'staff@snapservice.pk',
+        'staff@thesnapservice.com',
+      ].includes(cleanEmail);
+
+      if (isStaffAlias) {
+        match = allUsers.find(
+          (u) => u.id === 'user-staff-1' || (u.email || '').trim().toLowerCase().startsWith('staff@')
+        );
+      }
+    }
+
+    if (!match) {
+      return {
+        success: false,
+        message: cloudOffline
+          ? 'Central database is currently unreachable (522/503). Please restore Supabase or sign in on the device where this account was created.'
+          : 'Invalid email address.',
+      };
     }
 
     if (match.password) {
@@ -126,6 +171,9 @@ export function useAuth() {
 
     storage.setCurrentUser(userWithWs);
     setCurrentUser(userWithWs);
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new Event('snap_user_switched'));
+    }
     return { success: true, message: 'Login successful!', user: userWithWs };
   };
 
@@ -172,13 +220,16 @@ export function useAuth() {
     setUsers((prev) => [...prev, newUser]);
 
     // Save to Cloud Central Database so Admin sees the request immediately on all devices
-    try {
-      await apiSaveUser(newUser);
-    } catch (e) {
-      console.error('Error saving user to central cloud:', e);
+    const saveRes = await apiSaveUserWithStatus(newUser);
+    await refreshAuth();
+
+    if (!saveRes.synced) {
+      return {
+        success: true,
+        message: 'Signup saved locally, but central database is currently offline. Please notify Zunair Ahmad (Owner) once the database is online.',
+      };
     }
 
-    refreshAuth();
     return {
       success: true,
       message: 'Signup request submitted! Your account is pending Super Admin approval.',
@@ -190,9 +241,18 @@ export function useAuth() {
     email: string,
     pass: string,
     role: UserRole = 'user'
-  ): Promise<{ success: boolean; message: string }> => {
-    const allUsers = storage.getUsers();
-    const existing = allUsers.find((u) => u.email.toLowerCase() === email.toLowerCase());
+  ): Promise<{ success: boolean; message: string; cloudSynced?: boolean }> => {
+    let allUsers = storage.getUsers();
+    try {
+      const cloudUsers = await apiFetchUsers();
+      if (Array.isArray(cloudUsers) && cloudUsers.length > 0) {
+        cloudUsers.forEach((u) => storage.saveUser(u));
+        allUsers = storage.getUsers();
+      }
+    } catch {}
+
+    const cleanEmail = email.trim().toLowerCase();
+    const existing = allUsers.find((u) => u.email.toLowerCase() === cleanEmail);
 
     if (existing) {
       return { success: false, message: 'An account with this email already exists.' };
@@ -204,8 +264,8 @@ export function useAuth() {
     const newUser: UserAccount = {
       id: userId,
       workspaceId: role === 'super_admin' ? 'ws_user-super-admin' : `ws_${userId}`,
-      name,
-      email,
+      name: name.trim(),
+      email: cleanEmail,
       password: hashedPassword,
       role,
       approved: true, // Super Admin direct creation is pre-approved
@@ -214,11 +274,20 @@ export function useAuth() {
     };
 
     storage.saveUser(newUser);
-    try {
-      await apiSaveUser(newUser);
-    } catch {}
-    refreshAuth();
-    return { success: true, message: `Account created for ${name} (${role})` };
+    setUsers(storage.getUsers());
+
+    const saveRes = await apiSaveUserWithStatus(newUser);
+    await refreshAuth();
+
+    if (!saveRes.synced) {
+      return {
+        success: true,
+        cloudSynced: false,
+        message: `Account created locally for ${newUser.name}, ⚠️ Warning: Database is currently offline (522/503) so it could NOT sync to cloud yet.`,
+      };
+    }
+
+    return { success: true, cloudSynced: true, message: `Account created & synced for ${newUser.name} (${role})` };
   };
 
   const approveUser = async (userId: string) => {
@@ -227,10 +296,8 @@ export function useAuth() {
       const updated: UserAccount = { ...target, approved: true, active: true };
       storage.saveUser(updated);
       setUsers((prev) => prev.map((u) => (u.id === userId ? updated : u)));
-      try {
-        await apiSaveUser(updated);
-      } catch {}
-      refreshAuth();
+      await apiSaveUserWithStatus(updated);
+      await refreshAuth();
     }
   };
 
@@ -240,33 +307,35 @@ export function useAuth() {
       const updated: UserAccount = { ...target, active: !target.active };
       storage.saveUser(updated);
       setUsers((prev) => prev.map((u) => (u.id === userId ? updated : u)));
-      try {
-        await apiSaveUser(updated);
-      } catch {}
-      refreshAuth();
+      await apiSaveUserWithStatus(updated);
+      await refreshAuth();
     }
   };
 
   const updateUserRole = async (userId: string, newRole: UserRole) => {
-    const target = users.find((u) => u.id === userId);
+    const allUsers = storage.getUsers();
+    const target = allUsers.find((u) => u.id === userId) || users.find((u) => u.id === userId);
     if (target) {
-      const updated: UserAccount = { ...target, role: newRole };
+      const updated: UserAccount = {
+        ...target,
+        role: newRole,
+        workspaceId: newRole === 'super_admin' ? 'ws_user-super-admin' : (target.workspaceId === 'ws_user-super-admin' && target.id !== 'user-super-admin' ? `ws_${target.id}` : target.workspaceId),
+      };
       storage.saveUser(updated);
       setUsers((prev) => prev.map((u) => (u.id === userId ? updated : u)));
       if (currentUser?.id === userId) {
-        storage.setCurrentUser(updated);
-        setCurrentUser(updated);
+        const nextCur = currentUser.originalAdminId ? { ...updated, originalAdminId: currentUser.originalAdminId } : updated;
+        storage.setCurrentUser(nextCur);
+        setCurrentUser(nextCur);
       }
-      try {
-        await apiSaveUser(updated);
-      } catch {}
-      refreshAuth();
+      await apiSaveUserWithStatus(updated);
+      await refreshAuth();
     }
   };
 
   const updateUserDetails = async (
     userId: string,
-    updates: { name?: string; email?: string; phone?: string }
+    updates: { name?: string; email?: string; phone?: string; role?: UserRole }
   ): Promise<{ success: boolean; message: string }> => {
     const allUsers = storage.getUsers();
     const target = allUsers.find((u) => u.id === userId);
@@ -285,26 +354,33 @@ export function useAuth() {
       }
     }
 
+    const nextRole = updates.role || target.role;
     const updated: UserAccount = {
       ...target,
       name: updates.name?.trim() || target.name,
       email: updates.email?.trim().toLowerCase() || target.email,
       phone: updates.phone !== undefined ? updates.phone.trim() : target.phone,
+      role: nextRole,
+      workspaceId:
+        nextRole === 'super_admin' || target.id === 'user-super-admin'
+          ? 'ws_user-super-admin'
+          : (target.workspaceId === 'ws_user-super-admin' ? `ws_${target.id}` : (target.workspaceId || `ws_${target.id}`)),
     };
 
     storage.saveUser(updated);
     setUsers((prev) => prev.map((u) => (u.id === userId ? updated : u)));
 
     if (currentUser?.id === userId) {
-      storage.setCurrentUser(updated);
-      setCurrentUser(updated);
+      const nextCur = currentUser.originalAdminId ? { ...updated, originalAdminId: currentUser.originalAdminId } : updated;
+      storage.setCurrentUser(nextCur);
+      setCurrentUser(nextCur);
     }
 
-    try {
-      await apiSaveUser(updated);
-    } catch {}
-
-    refreshAuth();
+    const saveRes = await apiSaveUserWithStatus(updated);
+    await refreshAuth();
+    if (!saveRes.synced) {
+      return { success: true, message: `Updated ${updated.name} locally (cloud database currently offline).` };
+    }
     return { success: true, message: `Account details updated for ${updated.name}` };
   };
 
@@ -399,13 +475,11 @@ export function useAuth() {
     }
 
     // Cloud DB sync
-    try {
-      await apiSaveUser(updatedUser);
-    } catch (e) {
-      console.error('Error saving updated password to cloud:', e);
+    const saveRes = await apiSaveUserWithStatus(updatedUser);
+    await refreshAuth();
+    if (!saveRes.synced) {
+      return { success: true, message: `Password updated locally for ${target.name} (cloud database currently offline).` };
     }
-
-    refreshAuth();
     return { success: true, message: `Password for ${target.name} updated successfully!` };
   };
 

@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { getTasksFromDb, saveTaskToDb, deleteTaskFromDb } from '@/lib/server-db';
+import { getTasksFromDb, saveTaskToDb, deleteTaskFromDb, DatabaseUnavailableError } from '@/lib/server-db';
 import { TaskItem } from '@/lib/types';
 import { handleConditionalGet } from '@/lib/http-cache';
 
@@ -20,7 +20,8 @@ export async function GET(request: Request) {
     return handleConditionalGet(request, { success: true, tasks });
   } catch (error) {
     console.error('API GET /api/tasks error:', error);
-    return NextResponse.json({ error: 'Failed to fetch tasks' }, { status: 500 });
+    const status = error instanceof DatabaseUnavailableError ? 503 : 500;
+    return NextResponse.json({ error: 'Failed to fetch tasks', dbOffline: status === 503 }, { status });
   }
 }
 
@@ -44,7 +45,8 @@ export async function POST(request: Request) {
     );
   } catch (error) {
     console.error('API POST /api/tasks error:', error);
-    return NextResponse.json({ error: 'Failed to save task' }, { status: 500 });
+    const status = error instanceof DatabaseUnavailableError ? 503 : 500;
+    return NextResponse.json({ error: 'Failed to save task', dbOffline: status === 503 }, { status });
   }
 }
 
@@ -60,6 +62,7 @@ export async function DELETE(request: Request) {
     return NextResponse.json({ success: true });
   } catch (error) {
     console.error('API DELETE /api/tasks error:', error);
-    return NextResponse.json({ error: 'Failed to delete task' }, { status: 500 });
+    const status = error instanceof DatabaseUnavailableError ? 503 : 500;
+    return NextResponse.json({ error: 'Failed to delete task', dbOffline: status === 503 }, { status });
   }
 }

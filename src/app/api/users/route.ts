@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { getUsersFromDb, saveUserToDb, deleteUserFromDb } from '@/lib/server-db';
+import { getUsersFromDb, saveUserToDb, deleteUserFromDb, DatabaseUnavailableError } from '@/lib/server-db';
 import { UserAccount } from '@/lib/types';
 
 export const dynamic = 'force-dynamic';
@@ -20,7 +20,11 @@ export async function GET() {
     );
   } catch (error) {
     console.error('API GET /api/users error:', error);
-    return NextResponse.json({ error: 'Failed to fetch users' }, { status: 500 });
+    const status = error instanceof DatabaseUnavailableError ? 503 : 500;
+    return NextResponse.json(
+      { success: false, dbOffline: status === 503, error: 'Failed to fetch users' },
+      { status, headers: { 'Cache-Control': 'no-store, no-cache, must-revalidate' } }
+    );
   }
 }
 
@@ -44,7 +48,11 @@ export async function POST(request: Request) {
     );
   } catch (error) {
     console.error('API POST /api/users error:', error);
-    return NextResponse.json({ error: 'Failed to save user' }, { status: 500 });
+    const status = error instanceof DatabaseUnavailableError ? 503 : 500;
+    return NextResponse.json(
+      { success: false, dbOffline: status === 503, error: 'Failed to save user' },
+      { status, headers: { 'Cache-Control': 'no-store, no-cache, must-revalidate' } }
+    );
   }
 }
 
@@ -78,6 +86,10 @@ export async function DELETE(request: Request) {
     );
   } catch (error) {
     console.error('API DELETE /api/users error:', error);
-    return NextResponse.json({ error: 'Failed to delete user' }, { status: 500 });
+    const status = error instanceof DatabaseUnavailableError ? 503 : 500;
+    return NextResponse.json(
+      { success: false, dbOffline: status === 503, error: 'Failed to delete user' },
+      { status, headers: { 'Cache-Control': 'no-store, no-cache, must-revalidate' } }
+    );
   }
 }

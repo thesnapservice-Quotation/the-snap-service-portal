@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { getExpensesFromDb, saveExpenseToDb, deleteExpenseFromDb } from '@/lib/server-db';
+import { getExpensesFromDb, saveExpenseToDb, deleteExpenseFromDb, DatabaseUnavailableError } from '@/lib/server-db';
 import { StudioExpense } from '@/lib/types';
 import { generateSecureId } from '@/lib/crypto';
 import { handleConditionalGet } from '@/lib/http-cache';
@@ -15,9 +15,10 @@ export async function GET(request: Request) {
     return handleConditionalGet(request, { success: true, expenses });
   } catch (error) {
     console.error('API GET /api/expenses error:', error);
+    const status = error instanceof DatabaseUnavailableError ? 503 : 500;
     return NextResponse.json(
-      { error: 'Failed to fetch studio expenses' },
-      { status: 500 }
+      { error: 'Failed to fetch studio expenses', dbOffline: status === 503 },
+      { status }
     );
   }
 }
@@ -59,9 +60,10 @@ export async function POST(request: Request) {
     );
   } catch (error) {
     console.error('API POST /api/expenses error:', error);
+    const status = error instanceof DatabaseUnavailableError ? 503 : 500;
     return NextResponse.json(
-      { error: 'Failed to save expense' },
-      { status: 500 }
+      { error: 'Failed to save expense', dbOffline: status === 503 },
+      { status }
     );
   }
 }
@@ -99,9 +101,10 @@ export async function DELETE(request: Request) {
     );
   } catch (error) {
     console.error('API DELETE /api/expenses error:', error);
+    const status = error instanceof DatabaseUnavailableError ? 503 : 500;
     return NextResponse.json(
-      { error: 'Failed to delete expense' },
-      { status: 500 }
+      { error: 'Failed to delete expense', dbOffline: status === 503 },
+      { status }
     );
   }
 }

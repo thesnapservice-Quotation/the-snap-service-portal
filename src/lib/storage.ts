@@ -68,6 +68,31 @@ export const storage = {
     }
   },
 
+  setWorkspaceQuotations: (workspaceId: string, workspaceQuotations: Quotation[]): void => {
+    if (typeof window === 'undefined') return;
+    try {
+      const targetWs = storage.resolveWorkspaceKey(workspaceId);
+      const deletedIds = storage.getDeletedIds();
+      const existingAll = storage.getQuotations();
+
+      // Keep quotations belonging to OTHER workspaces intact so switching accounts never wipes them
+      const otherWorkspaceQuotes = existingAll.filter((q) => {
+        const qWs = q.workspaceId ? storage.resolveWorkspaceKey(q.workspaceId) : storage.resolveWorkspaceKey(q.userId);
+        return qWs !== targetWs;
+      });
+
+      const cleanWsQuotes = (workspaceQuotations || []).filter((q) => {
+        const idMatch = q.id && deletedIds.has(q.id.toLowerCase());
+        const numMatch = q.quotationNumber && deletedIds.has(q.quotationNumber.toLowerCase());
+        return !idMatch && !numMatch;
+      });
+
+      localStorage.setItem(STORAGE_KEYS.QUOTATIONS, JSON.stringify([...cleanWsQuotes, ...otherWorkspaceQuotes]));
+    } catch (e) {
+      console.error('Error writing workspace quotations to localStorage', e);
+    }
+  },
+
   getDeletedIds: (): Set<string> => {
     if (typeof window === 'undefined') return new Set();
     try {
@@ -353,9 +378,21 @@ export const storage = {
     let updated: UserAccount[];
     if (idx >= 0) {
       updated = [...list];
-      updated[idx] = { ...updated[idx], ...user };
+      const existing = updated[idx];
+      // Protect an updated hashed Super Admin password from being overwritten by factory seed fallback ('admin123')
+      const incomingIsDefaultSeedPass =
+        user.id === 'user-super-admin' &&
+        user.password === 'admin123' &&
+        existing.password &&
+        existing.password !== 'admin123' &&
+        existing.password.length >= 32;
+      updated[idx] = {
+        ...existing,
+        ...user,
+        password: incomingIsDefaultSeedPass ? existing.password : user.password,
+      };
     } else {
-      updated = [user, ...list];
+      updated = [...list, user];
     }
     if (typeof window !== 'undefined') {
       localStorage.setItem(STORAGE_KEYS.USERS, JSON.stringify(updated));
@@ -695,6 +732,27 @@ export const storage = {
     }
   },
 
+  setWorkspaceTasks: (workspaceId: string, tasks: TaskItem[]) => {
+    if (typeof window === 'undefined') return;
+    try {
+      const targetWs = storage.resolveWorkspaceKey(workspaceId);
+      if (targetWs === 'ws_user-super-admin') {
+        localStorage.setItem(STORAGE_KEYS.TASKS, JSON.stringify(tasks));
+      } else {
+        const existingAll = storage.getTasks();
+        const incomingIds = new Set(tasks.map((t) => t.id));
+        const userId = targetWs.replace(/^ws_/, '');
+        const otherTasks = existingAll.filter(
+          (t) => !incomingIds.has(t.id) && t.workspaceId !== targetWs && t.assignedToUserId !== userId
+        );
+        localStorage.setItem(STORAGE_KEYS.TASKS, JSON.stringify([...tasks, ...otherTasks]));
+      }
+      window.dispatchEvent(new Event('snap_tasks_updated'));
+    } catch (e) {
+      console.error('Error writing workspace tasks to localStorage', e);
+    }
+  },
+
   // Studio Expenses & Team Advances LocalStorage Engine
   getExpenses: (): StudioExpense[] => {
     if (typeof window === 'undefined') return [];
@@ -751,6 +809,22 @@ export const storage = {
       window.dispatchEvent(new Event('snap_expenses_updated'));
     } catch (e) {
       console.error('Error writing all expenses to localStorage', e);
+    }
+  },
+
+  setWorkspaceExpenses: (workspaceId: string, expenses: StudioExpense[]) => {
+    if (typeof window === 'undefined') return;
+    try {
+      const targetWs = storage.resolveWorkspaceKey(workspaceId);
+      const existingAll = storage.getExpenses();
+      const otherExpenses = existingAll.filter((e) => {
+        const eWs = e.workspaceId ? storage.resolveWorkspaceKey(e.workspaceId) : 'ws_user-super-admin';
+        return eWs !== targetWs;
+      });
+      localStorage.setItem(STORAGE_KEYS.EXPENSES, JSON.stringify([...expenses, ...otherExpenses]));
+      window.dispatchEvent(new Event('snap_expenses_updated'));
+    } catch (e) {
+      console.error('Error writing workspace expenses to localStorage', e);
     }
   },
 

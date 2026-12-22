@@ -32,8 +32,31 @@ const rawDbKey = (
 const DEFAULT_SERVICE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InpsZ2JkdmFueWx2b29hZGtmaXB4Iiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImlhdCI6MTc5Mjc1MDY4OSwiZXhwIjoyMTA4MzI2Njg5fQ.AWS1wWwpfeU72l0hzrsPAROx78tqlKiIk5aLqq6ZlG4';
 const SUPABASE_KEY = (rawDbKey && rawDbKey !== '[SENSITIVE]') ? rawDbKey : DEFAULT_SERVICE_KEY;
 
-// High-Availability Central Cloud Backup Endpoints
-const PRIMARY_CLOUD_DB = 'https://jsonblob.com/api/jsonBlob/1339847291029315584';
+// High-Availability Database Availability Error
+export class DatabaseUnavailableError extends Error {
+  statusCode = 503;
+  constructor(message = 'Supabase database is temporarily unreachable') {
+    super(message);
+    this.name = 'DatabaseUnavailableError';
+  }
+}
+
+async function fetchWithTimeout(
+  url: string,
+  options: RequestInit = {},
+  timeoutMs = 9000
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, {
+      ...options,
+      signal: controller.signal,
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 // In-memory runtime cache for microsecond performance on active serverless instance
 const memoryStore: Map<string, Quotation> =
@@ -59,7 +82,7 @@ const TASKS_TTL_MS = 25000;
 let devicesCache: MemoryCacheEntry<DeviceSubscription[]> | null = null;
 const DEVICES_TTL_MS = 60000; // 60s TTL
 
-let expensesCache: MemoryCacheEntry<StudioExpense[]> | null = null;
+const expensesCacheMap = new Map<string, MemoryCacheEntry<StudioExpense[]>>();
 const EXPENSES_TTL_MS = 25000;
 
 let usersCacheTimestamp = 0;
@@ -104,8 +127,7 @@ export function invalidateDevicesCache() {
 }
 
 export function invalidateExpensesCache() {
-  expensesCache = null;
-  cachedExpenses = null;
+  expensesCacheMap.clear();
 }
 
 /**
@@ -287,6 +309,7 @@ export async function getQuotationsFromDb(workspaceId?: string): Promise<Quotati
     finalList = quotationsCache.data;
   } else {
     let fetchedList: Quotation[] | null = null;
+    let dbReachable = false;
 
     // 1. Query Supabase via official client
     try {
@@ -295,7 +318,8 @@ export async function getQuotationsFromDb(workspaceId?: string): Promise<Quotati
         .select('*')
         .order('updated_at', { ascending: false });
 
-      if (!error && Array.isArray(data) && data.length > 0) {
+      if (!error && Array.isArray(data)) {
+        dbReachable = true;
         fetchedList = data.map(parseSupabaseRow);
       }
     } catch (e) {
@@ -303,10 +327,10 @@ export async function getQuotationsFromDb(workspaceId?: string): Promise<Quotati
     }
 
     // 2. Query Supabase REST API fallback
-    if (!fetchedList && SUPABASE_URL && SUPABASE_KEY) {
+    if (!dbReachable && SUPABASE_URL && SUPABASE_KEY) {
       try {
         const endpoint = `${SUPABASE_URL}/rest/v1/quotations?select=*&order=updated_at.desc`;
-        const res = await fetch(endpoint, {
+        const res = await fetchWithTimeout(endpoint, {
           headers: {
             'apikey': SUPABASE_KEY,
             'Authorization': `Bearer ${SUPABASE_KEY}`,
@@ -316,7 +340,8 @@ export async function getQuotationsFromDb(workspaceId?: string): Promise<Quotati
         });
         if (res.ok) {
           const rows = await res.json();
-          if (Array.isArray(rows) && rows.length > 0) {
+          if (Array.isArray(rows)) {
+            dbReachable = true;
             fetchedList = rows.map(parseSupabaseRow);
           }
         }
@@ -325,36 +350,38 @@ export async function getQuotationsFromDb(workspaceId?: string): Promise<Quotati
       }
     }
 
-    // 3. Fallback to memory store if database is cold
-    if (!fetchedList || fetchedList.length === 0) {
-      if (memoryStore.size > 0) {
-        fetchedList = Array.from(new Set(memoryStore.values()));
+    // If database is unreachable, do NOT cache [] or falsely claim 0 quotations
+    if (!dbReachable) {
+      if (quotationsCache && quotationsCache.data.length > 0) {
+        finalList = quotationsCache.data;
+      } else {
+        throw new DatabaseUnavailableError('Unable to reach Supabase quotations table');
       }
-    }
+    } else {
+      finalList = (fetchedList || []).filter(
+        (q) => q && q.id && !q.id.startsWith('sys_') && !(q as any).full_data?.isSystemTaskRecord && !(q as any).full_data?.isSystemSettingsRecord && !(q as any).full_data?.isSystemServicesRecord
+      );
 
-    finalList = (fetchedList || []).filter(
-      (q) => q && q.id && !q.id.startsWith('sys_') && !(q as any).full_data?.isSystemTaskRecord && !(q as any).full_data?.isSystemSettingsRecord && !(q as any).full_data?.isSystemServicesRecord
-    );
-
-    // Auto-expire unconfirmed quotations and sync into in-memory store
-    for (const q of finalList) {
-      if (isQuotationExpired(q)) {
-        q.previousStatus = q.status !== 'trash' ? q.status : (q.previousStatus || 'sent');
-        q.status = 'trash';
-        q.isDeleted = true;
-        q.autoExpired = true;
-        q.autoExpiredReason = 'Event date arrived/passed without client confirmation';
-        if (!q.deletedAt) q.deletedAt = new Date().toISOString();
+      // Auto-expire unconfirmed quotations and sync into in-memory store
+      for (const q of finalList) {
+        if (isQuotationExpired(q)) {
+          q.previousStatus = q.status !== 'trash' ? q.status : (q.previousStatus || 'sent');
+          q.status = 'trash';
+          q.isDeleted = true;
+          q.autoExpired = true;
+          q.autoExpiredReason = 'Event date arrived/passed without client confirmation';
+          if (!q.deletedAt) q.deletedAt = new Date().toISOString();
+        }
+        if (q.id) memoryStore.set(q.id.toLowerCase(), q);
+        if (q.quotationNumber) memoryStore.set(q.quotationNumber.toLowerCase(), q);
       }
-      if (q.id) memoryStore.set(q.id.toLowerCase(), q);
-      if (q.quotationNumber) memoryStore.set(q.quotationNumber.toLowerCase(), q);
-    }
 
-    // Store in TTL cache
-    quotationsCache = {
-      data: finalList,
-      timestamp: now,
-    };
+      // Store in TTL cache only when database was truly reachable
+      quotationsCache = {
+        data: finalList,
+        timestamp: now,
+      };
+    }
   }
 
   const scopedList = targetWorkspace
@@ -594,11 +621,6 @@ export async function saveQuotationToDb(quotation: Quotation): Promise<Quotation
 
   toSave.securityPin = finalPin;
 
-  // 1. Update in-memory store immediately
-  if (toSave.id) memoryStore.set(toSave.id.toLowerCase(), toSave);
-  if (toSave.quotationNumber) memoryStore.set(toSave.quotationNumber.toLowerCase(), toSave);
-  invalidateQuotationsCache();
-
   // 2. Persist to Supabase Database (Official SDK with REST fallback)
   const dbPayload = {
     id: toSave.id,
@@ -613,13 +635,16 @@ export async function saveQuotationToDb(quotation: Quotation): Promise<Quotation
     updated_at: now,
   };
 
+  let writeSucceeded = false;
   try {
     const { error } = await supabase.from('quotations').upsert(dbPayload, { onConflict: 'id' });
-    if (error) {
+    if (!error) {
+      writeSucceeded = true;
+    } else {
       console.error('Supabase SDK upsert error:', error);
       // Fallback: Try REST API
       if (SUPABASE_URL && SUPABASE_KEY) {
-        await fetch(`${SUPABASE_URL}/rest/v1/quotations?on_conflict=id`, {
+        const restRes = await fetchWithTimeout(`${SUPABASE_URL}/rest/v1/quotations?on_conflict=id`, {
           method: 'POST',
           headers: {
             'apikey': SUPABASE_KEY,
@@ -629,23 +654,25 @@ export async function saveQuotationToDb(quotation: Quotation): Promise<Quotation
           },
           body: JSON.stringify(dbPayload),
         });
+        if (restRes.ok) {
+          writeSucceeded = true;
+        }
       }
     }
   } catch (e) {
     console.error('Supabase save exception:', e);
   }
 
-  // 3. Persist to High-Availability Cloud Backup Store
-  try {
-    const all = Array.from(new Set(memoryStore.values()));
-    await fetch(PRIMARY_CLOUD_DB, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
-      body: JSON.stringify(all),
-    });
-  } catch {}
+  if (!writeSucceeded) {
+    throw new DatabaseUnavailableError('Failed to save quotation to Supabase');
+  }
 
-  // 4. Mirror to Google Drive Webhook if configured
+  // Update in-memory store only after confirmed write
+  if (toSave.id) memoryStore.set(toSave.id.toLowerCase(), toSave);
+  if (toSave.quotationNumber) memoryStore.set(toSave.quotationNumber.toLowerCase(), toSave);
+  invalidateQuotationsCache();
+
+  // Mirror to Google Drive Webhook if configured
   const googleWebhook = process.env.GOOGLE_DRIVE_WEBHOOK_URL;
   if (googleWebhook) {
     try {
@@ -682,19 +709,21 @@ export async function deleteQuotationFromDb(id: string): Promise<boolean> {
   }
 
   // 2. Delete from Supabase via SDK
+  let deleteSucceeded = false;
   try {
-    await supabase
+    const { error } = await supabase
       .from('quotations')
       .delete()
       .or(`id.eq.${id},id.ilike.${id},quotation_number.eq.${id},quotation_number.ilike.${id}`);
+    if (!error) deleteSucceeded = true;
   } catch (e) {
     console.error('Supabase SDK delete error:', e);
   }
 
   // 3. Fallback: Delete from Supabase REST API
-  if (SUPABASE_URL && SUPABASE_KEY) {
+  if (!deleteSucceeded && SUPABASE_URL && SUPABASE_KEY) {
     try {
-      await fetch(
+      const delRes = await fetchWithTimeout(
         `${SUPABASE_URL}/rest/v1/quotations?or=(id.eq.${encodeURIComponent(id)},quotation_number.ilike.${encodeURIComponent(id)})`,
         {
           method: 'DELETE',
@@ -704,26 +733,15 @@ export async function deleteQuotationFromDb(id: string): Promise<boolean> {
           },
         }
       );
+      if (delRes.ok) deleteSucceeded = true;
     } catch (e) {
       console.error('Supabase REST delete exception:', e);
     }
   }
 
-  // 4. Sync deletion to High-Availability Cloud Backup Store
-  try {
-    const all = Array.from(new Set(memoryStore.values())).filter(
-      (q) =>
-        q.id !== id &&
-        q.id.toLowerCase() !== cleanKey &&
-        q.quotationNumber !== id &&
-        q.quotationNumber.toLowerCase() !== cleanKey
-    );
-    await fetch(PRIMARY_CLOUD_DB, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
-      body: JSON.stringify(all),
-    });
-  } catch {}
+  if (!deleteSucceeded) {
+    throw new DatabaseUnavailableError('Failed to delete quotation from Supabase');
+  }
 
   return true;
 }
@@ -738,6 +756,7 @@ export async function getSettingsFromDb(workspaceOrUserId?: string): Promise<App
 
   const defaultWsSettings = getDefaultSettingsForWorkspace(targetWs);
   const sysId = `sys_settings_${targetWs}`;
+  let dbReachable = false;
 
   // 1. Try fetching from Supabase 'quotations' table with sys_settings_${targetWs}
   try {
@@ -745,28 +764,32 @@ export async function getSettingsFromDb(workspaceOrUserId?: string): Promise<App
       .from('quotations')
       .select('full_data')
       .eq('id', sysId)
-      .single();
+      .maybeSingle();
 
-    if (!error && data?.full_data?.settings?.bank) {
-      const parsed = {
-        ...defaultWsSettings,
-        ...data.full_data.settings,
-        workspaceId: targetWs,
-        permanentTeamMembers: data.full_data.settings.permanentTeamMembers || defaultWsSettings.permanentTeamMembers || [],
-        teamRoles: (data.full_data.settings.teamRoles && Array.isArray(data.full_data.settings.teamRoles) && data.full_data.settings.teamRoles.length > 0)
-          ? data.full_data.settings.teamRoles
-          : DEFAULT_TEAM_ROLES,
-      } as AppSettings;
-      cachedSettingsMap.set(targetWs, parsed);
-      return parsed;
+    if (!error) {
+      dbReachable = true;
+      if (data?.full_data?.settings?.bank) {
+        const parsed = {
+          ...defaultWsSettings,
+          ...data.full_data.settings,
+          workspaceId: targetWs,
+          permanentTeamMembers: data.full_data.settings.permanentTeamMembers || defaultWsSettings.permanentTeamMembers || [],
+          teamRoles: (data.full_data.settings.teamRoles && Array.isArray(data.full_data.settings.teamRoles) && data.full_data.settings.teamRoles.length > 0)
+            ? data.full_data.settings.teamRoles
+            : DEFAULT_TEAM_ROLES,
+        } as AppSettings;
+        cachedSettingsMap.set(targetWs, parsed);
+        return parsed;
+      }
+      return defaultWsSettings;
     }
   } catch {}
 
   // 2. Fallback to Supabase REST API
-  if (SUPABASE_URL && SUPABASE_KEY) {
+  if (!dbReachable && SUPABASE_URL && SUPABASE_KEY) {
     try {
       const endpoint = `${SUPABASE_URL}/rest/v1/quotations?id=eq.${encodeURIComponent(sysId)}&select=full_data`;
-      const res = await fetch(endpoint, {
+      const res = await fetchWithTimeout(endpoint, {
         headers: {
           'apikey': SUPABASE_KEY,
           'Authorization': `Bearer ${SUPABASE_KEY}`,
@@ -775,6 +798,7 @@ export async function getSettingsFromDb(workspaceOrUserId?: string): Promise<App
         cache: 'no-store',
       });
       if (res.ok) {
+        dbReachable = true;
         const rows = await res.json();
         if (rows && rows[0]?.full_data?.settings?.bank) {
           const parsed = {
@@ -789,11 +813,12 @@ export async function getSettingsFromDb(workspaceOrUserId?: string): Promise<App
           cachedSettingsMap.set(targetWs, parsed);
           return parsed;
         }
+        return defaultWsSettings;
       }
     } catch {}
   }
 
-  return defaultWsSettings;
+  throw new DatabaseUnavailableError('Unable to reach Supabase settings storage');
 }
 
 export async function saveSettingsToDb(settings: AppSettings, workspaceOrUserId?: string): Promise<AppSettings> {
@@ -859,13 +884,16 @@ export async function saveSettingsToDb(settings: AppSettings, workspaceOrUserId?
     updated_at: now,
   };
 
+  let writeSucceeded = false;
   try {
     const { error } = await supabase
       .from('quotations')
       .upsert(dbPayload, { onConflict: 'id' });
-    if (error && SUPABASE_URL && SUPABASE_KEY) {
+    if (!error) {
+      writeSucceeded = true;
+    } else if (SUPABASE_URL && SUPABASE_KEY) {
       console.error('Supabase SDK upsert error for settings, falling back to REST:', error);
-      await fetch(`${SUPABASE_URL}/rest/v1/quotations?on_conflict=id`, {
+      const res = await fetchWithTimeout(`${SUPABASE_URL}/rest/v1/quotations?on_conflict=id`, {
         method: 'POST',
         headers: {
           'apikey': SUPABASE_KEY,
@@ -875,12 +903,13 @@ export async function saveSettingsToDb(settings: AppSettings, workspaceOrUserId?
         },
         body: JSON.stringify(dbPayload),
       });
+      if (res.ok) writeSucceeded = true;
     }
   } catch (e) {
     console.error('Error saving settings to Supabase quotations:', e);
     if (SUPABASE_URL && SUPABASE_KEY) {
       try {
-        await fetch(`${SUPABASE_URL}/rest/v1/quotations?on_conflict=id`, {
+        const res = await fetchWithTimeout(`${SUPABASE_URL}/rest/v1/quotations?on_conflict=id`, {
           method: 'POST',
           headers: {
             'apikey': SUPABASE_KEY,
@@ -890,8 +919,13 @@ export async function saveSettingsToDb(settings: AppSettings, workspaceOrUserId?
           },
           body: JSON.stringify(dbPayload),
         });
+        if (res.ok) writeSucceeded = true;
       } catch {}
     }
+  }
+
+  if (!writeSucceeded) {
+    throw new DatabaseUnavailableError('Failed to save settings to Supabase');
   }
 
   return settingsToSave;
@@ -905,52 +939,82 @@ export async function getServicesFromDb(workspaceOrUserId?: string): Promise<Ser
     return cachedServicesMap.get(targetWs)!;
   }
 
+  let dbReachable = false;
   try {
     const sysId = `sys_services_${targetWs}`;
-    const { data } = await supabase
+    const { data, error } = await supabase
       .from('quotations')
       .select('full_data')
       .eq('id', sysId)
-      .single();
+      .maybeSingle();
 
-    if (data?.full_data?.services && Array.isArray(data.full_data.services) && data.full_data.services.length > 0) {
-      const list = data.full_data.services as Service[];
-      cachedServicesMap.set(targetWs, list);
-      return list;
+    if (!error) {
+      dbReachable = true;
+      if (data?.full_data?.services && Array.isArray(data.full_data.services) && data.full_data.services.length > 0) {
+        const list = data.full_data.services as Service[];
+        cachedServicesMap.set(targetWs, list);
+        return list;
+      }
+      return DEFAULT_SERVICES;
     }
   } catch {}
 
-  return DEFAULT_SERVICES;
+  if (!dbReachable && SUPABASE_URL && SUPABASE_KEY) {
+    try {
+      const sysId = `sys_services_${targetWs}`;
+      const endpoint = `${SUPABASE_URL}/rest/v1/quotations?id=eq.${encodeURIComponent(sysId)}&select=full_data`;
+      const res = await fetchWithTimeout(endpoint, {
+        headers: {
+          'apikey': SUPABASE_KEY,
+          'Authorization': `Bearer ${SUPABASE_KEY}`,
+          'Content-Type': 'application/json',
+        },
+        cache: 'no-store',
+      });
+      if (res.ok) {
+        dbReachable = true;
+        const rows = await res.json();
+        if (rows?.[0]?.full_data?.services && Array.isArray(rows[0].full_data.services) && rows[0].full_data.services.length > 0) {
+          const list = rows[0].full_data.services as Service[];
+          cachedServicesMap.set(targetWs, list);
+          return list;
+        }
+        return DEFAULT_SERVICES;
+      }
+    } catch {}
+  }
+
+  throw new DatabaseUnavailableError('Unable to reach Supabase services storage');
 }
 
 export async function saveServicesToDb(services: Service[], workspaceOrUserId?: string): Promise<Service[]> {
   const targetWs = getWorkspaceId(workspaceOrUserId);
   cachedServicesMap.set(targetWs, services);
 
-  try {
-    const sysId = `sys_services_${targetWs}`;
-    await supabase
-      .from('quotations')
-      .upsert({
-        id: sysId,
-        quotation_number: `SYS-SERVICES-${targetWs}`,
-        user_id: targetWs,
-        status: 'confirmed',
-        client: { name: `Services for ${targetWs}`, phone: '', quotationDate: new Date().toISOString(), eventDates: '' },
-        events: [],
-        inclusions: [],
-        payment: { grandTotal: 0, advanceReceived: 0, advanceType: 'fixed', balancePayable: 0 },
-        full_data: { isSystemServicesRecord: true, workspaceId: targetWs, services },
-        updated_at: new Date().toISOString(),
-      });
-  } catch (e) {
-    console.error('Error saving services to Supabase:', e);
+  const sysId = `sys_services_${targetWs}`;
+  const { error } = await supabase
+    .from('quotations')
+    .upsert({
+      id: sysId,
+      quotation_number: `SYS-SERVICES-${targetWs}`,
+      user_id: targetWs,
+      status: 'confirmed',
+      client: { name: `Services for ${targetWs}`, phone: '', quotationDate: new Date().toISOString(), eventDates: '' },
+      events: [],
+      inclusions: [],
+      payment: { grandTotal: 0, advanceReceived: 0, advanceType: 'fixed', balancePayable: 0 },
+      full_data: { isSystemServicesRecord: true, workspaceId: targetWs, services },
+      updated_at: new Date().toISOString(),
+    });
+
+  if (error) {
+    console.error('Error saving services to Supabase:', error);
+    throw new DatabaseUnavailableError('Failed to save services to Supabase');
   }
 
   return services;
 }
 
-const PRIMARY_USERS_CLOUD_DB = 'https://jsonblob.com/api/jsonBlob/1339847291029315585';
 let cachedUsers: UserAccount[] | null = null;
 
 function mergeWithSeedUsers(users: UserAccount[]): UserAccount[] {
@@ -958,7 +1022,9 @@ function mergeWithSeedUsers(users: UserAccount[]): UserAccount[] {
   SEED_USERS.forEach((u) => map.set(u.id.toLowerCase(), { ...u, workspaceId: 'ws_user-super-admin' }));
   users.forEach((u) => {
     if (u && u.id) {
-      const wsId = u.workspaceId || getWorkspaceId(u.id);
+      const wsId = (u.role === 'super_admin' || u.id === 'user-super-admin')
+        ? 'ws_user-super-admin'
+        : (u.workspaceId || getWorkspaceId(u.id));
       map.set(u.id.toLowerCase(), { ...u, workspaceId: wsId });
     }
   });
@@ -971,6 +1037,8 @@ export async function getUsersFromDb(): Promise<UserAccount[]> {
     return cachedUsers;
   }
 
+  let dbReachable = false;
+
   // 1. Try fetching from Supabase 'quotations' table under 'sys_users' (100% reliable registry)
   try {
     const { data, error } = await supabase
@@ -979,14 +1047,43 @@ export async function getUsersFromDb(): Promise<UserAccount[]> {
       .eq('id', 'sys_users')
       .maybeSingle();
 
-    if (!error && data?.full_data && Array.isArray(data.full_data.users)) {
-      const parsed: UserAccount[] = data.full_data.users;
-      const merged = mergeWithSeedUsers(parsed);
-      cachedUsers = merged;
-      usersCacheTimestamp = now;
-      return merged;
+    if (!error) {
+      dbReachable = true;
+      if (data?.full_data && Array.isArray(data.full_data.users)) {
+        const parsed: UserAccount[] = data.full_data.users;
+        const merged = mergeWithSeedUsers(parsed);
+        cachedUsers = merged;
+        usersCacheTimestamp = now;
+        return merged;
+      }
     }
   } catch {}
+
+  // 1b. Direct REST fallback for sys_users
+  if (!dbReachable && SUPABASE_URL && SUPABASE_KEY) {
+    try {
+      const endpoint = `${SUPABASE_URL}/rest/v1/quotations?id=eq.sys_users&select=full_data`;
+      const res = await fetchWithTimeout(endpoint, {
+        headers: {
+          'apikey': SUPABASE_KEY,
+          'Authorization': `Bearer ${SUPABASE_KEY}`,
+          'Content-Type': 'application/json',
+        },
+        cache: 'no-store',
+      });
+      if (res.ok) {
+        dbReachable = true;
+        const rows = await res.json();
+        if (Array.isArray(rows) && rows[0]?.full_data && Array.isArray(rows[0].full_data.users)) {
+          const parsed: UserAccount[] = rows[0].full_data.users;
+          const merged = mergeWithSeedUsers(parsed);
+          cachedUsers = merged;
+          usersCacheTimestamp = now;
+          return merged;
+        }
+      }
+    } catch {}
+  }
 
   // 2. Try fetching from Supabase table 'app_users'
   try {
@@ -995,36 +1092,31 @@ export async function getUsersFromDb(): Promise<UserAccount[]> {
       .select('*')
       .order('created_at', { ascending: false });
 
-    if (!error && Array.isArray(data) && data.length > 0) {
-      const parsed: UserAccount[] = data.map((r) => r.full_data || r);
-      const merged = mergeWithSeedUsers(parsed);
-      cachedUsers = merged;
-      return merged;
-    }
-  } catch {}
-
-  // 3. Try fetching from secondary Cloud DB
-  try {
-    const res = await fetch(PRIMARY_USERS_CLOUD_DB, {
-      headers: { 'Accept': 'application/json' },
-      cache: 'no-store',
-    });
-    if (res.ok) {
-      const data = await res.json();
+    if (!error) {
+      dbReachable = true;
       if (Array.isArray(data) && data.length > 0) {
-        const merged = mergeWithSeedUsers(data);
+        const parsed: UserAccount[] = data.map((r) => r.full_data || r);
+        const merged = mergeWithSeedUsers(parsed);
         cachedUsers = merged;
+        usersCacheTimestamp = now;
         return merged;
       }
     }
   } catch {}
 
-  if (cachedUsers && cachedUsers.length > 0) return cachedUsers;
+  if (!dbReachable) {
+    if (cachedUsers && cachedUsers.length > 0) return cachedUsers;
+    throw new DatabaseUnavailableError('Unable to reach Supabase users registry');
+  }
+
+  // Database IS reachable, just no custom users saved yet
   return SEED_USERS;
 }
 
 export async function saveUserToDb(user: UserAccount): Promise<UserAccount[]> {
-  const wsId = user.workspaceId || getWorkspaceId(user.id);
+  const wsId = (user.role === 'super_admin' || user.id === 'user-super-admin')
+    ? 'ws_user-super-admin'
+    : (user.workspaceId || getWorkspaceId(user.id));
   const userWithWs: UserAccount = {
     ...user,
     workspaceId: wsId,
@@ -1042,30 +1134,53 @@ export async function saveUserToDb(user: UserAccount): Promise<UserAccount[]> {
   } else {
     updatedList = [...current, userWithWs];
   }
-  cachedUsers = updatedList;
-  usersCacheTimestamp = Date.now();
 
   // 1. Save to Supabase 'quotations' table under 'sys_users' (100% guaranteed persistence)
+  let sysSaved = false;
+  const sysPayload = {
+    id: 'sys_users',
+    quotation_number: 'SYS-USERS',
+    user_id: 'ws_user-super-admin',
+    status: 'confirmed',
+    client: { name: 'Users Registry', phone: '', quotationDate: new Date().toISOString(), eventDates: '' },
+    events: [],
+    inclusions: [],
+    payment: { grandTotal: 0, advanceReceived: 0, advanceType: 'fixed', balancePayable: 0 },
+    full_data: { isSystemRecord: true, users: updatedList },
+    updated_at: new Date().toISOString(),
+  };
+
   try {
-    await supabase
+    const { error } = await supabase
       .from('quotations')
-      .upsert({
-        id: 'sys_users',
-        quotation_number: 'SYS-USERS',
-        user_id: 'ws_user-super-admin',
-        status: 'confirmed',
-        client: { name: 'Users Registry', phone: '', quotationDate: new Date().toISOString(), eventDates: '' },
-        events: [],
-        inclusions: [],
-        payment: { grandTotal: 0, advanceReceived: 0, advanceType: 'fixed', balancePayable: 0 },
-        full_data: { isSystemRecord: true, users: updatedList },
-        updated_at: new Date().toISOString(),
+      .upsert(sysPayload, { onConflict: 'id' });
+    if (!error) {
+      sysSaved = true;
+    } else if (SUPABASE_URL && SUPABASE_KEY) {
+      const restRes = await fetchWithTimeout(`${SUPABASE_URL}/rest/v1/quotations?on_conflict=id`, {
+        method: 'POST',
+        headers: {
+          'apikey': SUPABASE_KEY,
+          'Authorization': `Bearer ${SUPABASE_KEY}`,
+          'Content-Type': 'application/json',
+          'Prefer': 'resolution=merge-duplicates',
+        },
+        body: JSON.stringify(sysPayload),
       });
+      if (restRes.ok) sysSaved = true;
+    }
   } catch (e) {
     console.error('Error saving users to Supabase quotations:', e);
   }
 
-  // 2. Save to Supabase app_users table
+  if (!sysSaved) {
+    throw new DatabaseUnavailableError('Failed to save user account to Supabase');
+  }
+
+  cachedUsers = updatedList;
+  usersCacheTimestamp = Date.now();
+
+  // 2. Best-effort mirror to Supabase app_users table
   try {
     await supabase
       .from('app_users')
@@ -1079,15 +1194,6 @@ export async function saveUserToDb(user: UserAccount): Promise<UserAccount[]> {
         full_data: userWithWs,
         updated_at: new Date().toISOString(),
       });
-  } catch {}
-
-  // 3. Save to Cloud DB
-  try {
-    await fetch(PRIMARY_USERS_CLOUD_DB, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
-      body: JSON.stringify(updatedList),
-    });
   } catch {}
 
   return updatedList;
@@ -1109,12 +1215,11 @@ export async function deleteUserFromDb(userIdOrEmail: string): Promise<UserAccou
       u.id.toLowerCase() !== cleanTarget &&
       u.email.toLowerCase() !== cleanTarget
   );
-  cachedUsers = updatedList;
-  usersCacheTimestamp = Date.now();
 
   // 1. Save updated list to Supabase 'quotations' under 'sys_users'
+  let sysSaved = false;
   try {
-    await supabase
+    const { error } = await supabase
       .from('quotations')
       .upsert({
         id: 'sys_users',
@@ -1128,9 +1233,17 @@ export async function deleteUserFromDb(userIdOrEmail: string): Promise<UserAccou
         full_data: { isSystemRecord: true, users: updatedList },
         updated_at: new Date().toISOString(),
       });
+    if (!error) sysSaved = true;
   } catch (e) {
     console.error('Error updating sys_users in Supabase:', e);
   }
+
+  if (!sysSaved) {
+    throw new DatabaseUnavailableError('Failed to update users registry in Supabase');
+  }
+
+  cachedUsers = updatedList;
+  usersCacheTimestamp = Date.now();
 
   // 2. Delete from Supabase app_users table
   try {
@@ -1138,15 +1251,6 @@ export async function deleteUserFromDb(userIdOrEmail: string): Promise<UserAccou
   } catch {}
   try {
     await supabase.from('app_users').delete().eq('email', cleanTarget);
-  } catch {}
-
-  // 3. Update Cloud DB
-  try {
-    await fetch(PRIMARY_USERS_CLOUD_DB, {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
-      body: JSON.stringify(updatedList),
-    });
   } catch {}
 
   return updatedList;
@@ -1194,6 +1298,7 @@ export async function getTasksFromDb(workspaceOrUserId?: string): Promise<TaskIt
   }
 
   let parsed: TaskItem[] | null = null;
+  let dbReachable = false;
 
   // 2. Query Supabase registry record 'sys_global_tasks' in quotations table
   try {
@@ -1203,19 +1308,22 @@ export async function getTasksFromDb(workspaceOrUserId?: string): Promise<TaskIt
       .eq('id', 'sys_global_tasks')
       .maybeSingle();
 
-    if (!error && data?.full_data && Array.isArray(data.full_data.tasks)) {
-      parsed = data.full_data.tasks.map((t: any) => ({
-        ...t,
-        workspaceId: t.workspaceId || getWorkspaceId(t.assignedToUserId),
-      }));
+    if (!error) {
+      dbReachable = true;
+      if (data?.full_data && Array.isArray(data.full_data.tasks)) {
+        parsed = data.full_data.tasks.map((t: any) => ({
+          ...t,
+          workspaceId: t.workspaceId || getWorkspaceId(t.assignedToUserId),
+        }));
+      }
     }
   } catch {}
 
   // 3. Query REST API fallback directly
-  if (!parsed && SUPABASE_URL && SUPABASE_KEY) {
+  if (!dbReachable && SUPABASE_URL && SUPABASE_KEY) {
     try {
       const endpoint = `${SUPABASE_URL}/rest/v1/quotations?id=eq.sys_global_tasks&select=full_data`;
-      const res = await fetch(endpoint, {
+      const res = await fetchWithTimeout(endpoint, {
         headers: {
           'apikey': SUPABASE_KEY,
           'Authorization': `Bearer ${SUPABASE_KEY}`,
@@ -1224,6 +1332,7 @@ export async function getTasksFromDb(workspaceOrUserId?: string): Promise<TaskIt
         cache: 'no-store',
       });
       if (res.ok) {
+        dbReachable = true;
         const rows = await res.json();
         if (Array.isArray(rows) && rows.length > 0 && rows[0]?.full_data?.tasks) {
           parsed = rows[0].full_data.tasks.map((t: any) => ({
@@ -1235,9 +1344,12 @@ export async function getTasksFromDb(workspaceOrUserId?: string): Promise<TaskIt
     } catch {}
   }
 
-  // 4. Memory fallback
-  if (!parsed && cachedTasks) {
-    parsed = cachedTasks;
+  if (!dbReachable) {
+    if (tasksCache && tasksCache.data.length > 0) {
+      const list = tasksCache.data;
+      return targetWs ? list.filter((t) => isTaskAccessibleInScope(t, targetWs)) : list;
+    }
+    throw new DatabaseUnavailableError('Unable to reach Supabase tasks storage');
   }
 
   const finalList = parsed || [];
@@ -1288,23 +1400,24 @@ export async function saveTaskToDb(task: TaskItem): Promise<TaskItem> {
   } catch {}
 
   // 2. Save to Supabase 'quotations' table under 'sys_global_tasks' (100% guaranteed persistence)
-  try {
-    await supabase
-      .from('quotations')
-      .upsert({
-        id: 'sys_global_tasks',
-        quotation_number: 'SYS-TASKS',
-        user_id: 'system',
-        status: 'confirmed',
-        client: { name: 'Tasks Registry', phone: '', quotationDate: new Date().toISOString(), eventDates: '' },
-        events: [],
-        inclusions: [],
-        payment: { grandTotal: 0, advanceReceived: 0, advanceType: 'fixed', balancePayable: 0 },
-        full_data: { isSystemTaskRecord: true, tasks: updatedList },
-        updated_at: new Date().toISOString(),
-      });
-  } catch (e) {
-    console.error('Error saving sys_global_tasks to Supabase:', e);
+  const { error: sysErr } = await supabase
+    .from('quotations')
+    .upsert({
+      id: 'sys_global_tasks',
+      quotation_number: 'SYS-TASKS',
+      user_id: 'system',
+      status: 'confirmed',
+      client: { name: 'Tasks Registry', phone: '', quotationDate: new Date().toISOString(), eventDates: '' },
+      events: [],
+      inclusions: [],
+      payment: { grandTotal: 0, advanceReceived: 0, advanceType: 'fixed', balancePayable: 0 },
+      full_data: { isSystemTaskRecord: true, tasks: updatedList },
+      updated_at: new Date().toISOString(),
+    });
+
+  if (sysErr) {
+    console.error('Error saving sys_global_tasks to Supabase:', sysErr);
+    throw new DatabaseUnavailableError('Failed to save task to Supabase');
   }
 
   return taskToSave;
@@ -1322,22 +1435,24 @@ export async function deleteTaskFromDb(id: string): Promise<boolean> {
   } catch {}
 
   // 2. Save updated list to Supabase 'sys_global_tasks'
-  try {
-    await supabase
-      .from('quotations')
-      .upsert({
-        id: 'sys_global_tasks',
-        quotation_number: 'SYS-TASKS',
-        user_id: 'system',
-        status: 'confirmed',
-        client: { name: 'Tasks Registry', phone: '', quotationDate: new Date().toISOString(), eventDates: '' },
-        events: [],
-        inclusions: [],
-        payment: { grandTotal: 0, advanceReceived: 0, advanceType: 'fixed', balancePayable: 0 },
-        full_data: { isSystemTaskRecord: true, tasks: updatedList },
-        updated_at: new Date().toISOString(),
-      });
-  } catch {}
+  const { error: sysErr } = await supabase
+    .from('quotations')
+    .upsert({
+      id: 'sys_global_tasks',
+      quotation_number: 'SYS-TASKS',
+      user_id: 'system',
+      status: 'confirmed',
+      client: { name: 'Tasks Registry', phone: '', quotationDate: new Date().toISOString(), eventDates: '' },
+      events: [],
+      inclusions: [],
+      payment: { grandTotal: 0, advanceReceived: 0, advanceType: 'fixed', balancePayable: 0 },
+      full_data: { isSystemTaskRecord: true, tasks: updatedList },
+      updated_at: new Date().toISOString(),
+    });
+
+  if (sysErr) {
+    throw new DatabaseUnavailableError('Failed to delete task in Supabase');
+  }
 
   return true;
 }
@@ -1539,18 +1654,18 @@ export async function setHourlyDigestTracker(hourKey: string): Promise<void> {
 // Studio Expenses & Team Advances Central Persistence
 // ----------------------------------------------------
 
-let cachedExpenses: StudioExpense[] | null = null;
-
 export async function getExpensesFromDb(workspaceId?: string): Promise<StudioExpense[]> {
   const ws = workspaceId || 'ws_user-super-admin';
   const recordId = ws === 'ws_user-super-admin' ? 'sys_studio_expenses' : `sys_studio_expenses_${ws}`;
   const now = Date.now();
 
   // 1. High-Performance Egress Shield: Return in-memory cache if fresh
-  if (expensesCache && (now - expensesCache.timestamp < EXPENSES_TTL_MS)) {
-    if (ws === 'ws_user-super-admin') return expensesCache.data;
-    return expensesCache.data.filter((e) => !e.workspaceId || e.workspaceId === ws);
+  const cachedEntry = expensesCacheMap.get(recordId);
+  if (cachedEntry && (now - cachedEntry.timestamp < EXPENSES_TTL_MS)) {
+    return cachedEntry.data;
   }
+
+  let dbReachable = false;
 
   // 1. Try Supabase quotations table
   try {
@@ -1560,13 +1675,15 @@ export async function getExpensesFromDb(workspaceId?: string): Promise<StudioExp
       .eq('id', recordId)
       .maybeSingle();
 
-    if (!error && data?.full_data && Array.isArray(data.full_data.expenses)) {
-      cachedExpenses = data.full_data.expenses;
-      expensesCache = {
-        data: data.full_data.expenses,
-        timestamp: now,
-      };
-      return data.full_data.expenses;
+    if (!error) {
+      dbReachable = true;
+      if (data?.full_data && Array.isArray(data.full_data.expenses)) {
+        expensesCacheMap.set(recordId, {
+          data: data.full_data.expenses,
+          timestamp: now,
+        });
+        return data.full_data.expenses;
+      }
     }
   } catch (e) {
     console.error('Error fetching expenses from Supabase:', e);
@@ -1581,21 +1698,28 @@ export async function getExpensesFromDb(workspaceId?: string): Promise<StudioExp
         .eq('id', 'sys_studio_expenses')
         .maybeSingle();
 
-      if (!error && data?.full_data && Array.isArray(data.full_data.expenses)) {
-        const filtered = data.full_data.expenses.filter(
-          (e: StudioExpense) => !e.workspaceId || e.workspaceId === ws
-        );
-        cachedExpenses = data.full_data.expenses;
-        expensesCache = {
-          data: data.full_data.expenses,
-          timestamp: now,
-        };
-        return filtered;
+      if (!error) {
+        dbReachable = true;
+        if (data?.full_data && Array.isArray(data.full_data.expenses)) {
+          const filtered = data.full_data.expenses.filter(
+            (e: StudioExpense) => !e.workspaceId || e.workspaceId === ws
+          );
+          expensesCacheMap.set(recordId, {
+            data: filtered,
+            timestamp: now,
+          });
+          return filtered;
+        }
       }
     } catch {}
   }
 
-  if (cachedExpenses) return cachedExpenses;
+  if (!dbReachable) {
+    if (cachedEntry) return cachedEntry.data;
+    throw new DatabaseUnavailableError('Unable to reach Supabase expenses storage');
+  }
+
+  expensesCacheMap.set(recordId, { data: [], timestamp: now });
   return [];
 }
 
@@ -1612,27 +1736,27 @@ export async function saveExpenseToDb(expense: StudioExpense): Promise<StudioExp
   } else {
     updatedList = [expense, ...current];
   }
-  cachedExpenses = updatedList;
   invalidateExpensesCache();
 
   // Save to Supabase 'quotations' table under dedicated system record
-  try {
-    await supabase
-      .from('quotations')
-      .upsert({
-        id: recordId,
-        quotation_number: 'SYS-STUDIO-EXPENSES',
-        user_id: ws,
-        status: 'confirmed',
-        client: { name: 'Studio Expenses Registry', phone: '', quotationDate: new Date().toISOString(), eventDates: '' },
-        events: [],
-        inclusions: [],
-        payment: { grandTotal: 0, advanceReceived: 0, advanceType: 'fixed', balancePayable: 0 },
-        full_data: { isSystemRecord: true, expenses: updatedList },
-        updated_at: new Date().toISOString(),
-      });
-  } catch (e) {
-    console.error('Error saving expenses to Supabase:', e);
+  const { error } = await supabase
+    .from('quotations')
+    .upsert({
+      id: recordId,
+      quotation_number: 'SYS-STUDIO-EXPENSES',
+      user_id: ws,
+      status: 'confirmed',
+      client: { name: 'Studio Expenses Registry', phone: '', quotationDate: new Date().toISOString(), eventDates: '' },
+      events: [],
+      inclusions: [],
+      payment: { grandTotal: 0, advanceReceived: 0, advanceType: 'fixed', balancePayable: 0 },
+      full_data: { isSystemRecord: true, expenses: updatedList },
+      updated_at: new Date().toISOString(),
+    });
+
+  if (error) {
+    console.error('Error saving expenses to Supabase:', error);
+    throw new DatabaseUnavailableError('Failed to save expense to Supabase');
   }
 
   return updatedList;
@@ -1644,26 +1768,26 @@ export async function deleteExpenseFromDb(expenseId: string, workspaceId?: strin
   const current = await getExpensesFromDb(ws);
 
   const updatedList = current.filter((e) => e.id !== expenseId);
-  cachedExpenses = updatedList;
   invalidateExpensesCache();
 
-  try {
-    await supabase
-      .from('quotations')
-      .upsert({
-        id: recordId,
-        quotation_number: 'SYS-STUDIO-EXPENSES',
-        user_id: ws,
-        status: 'confirmed',
-        client: { name: 'Studio Expenses Registry', phone: '', quotationDate: new Date().toISOString(), eventDates: '' },
-        events: [],
-        inclusions: [],
-        payment: { grandTotal: 0, advanceReceived: 0, advanceType: 'fixed', balancePayable: 0 },
-        full_data: { isSystemRecord: true, expenses: updatedList },
-        updated_at: new Date().toISOString(),
-      });
-  } catch (e) {
-    console.error('Error deleting expense in Supabase:', e);
+  const { error } = await supabase
+    .from('quotations')
+    .upsert({
+      id: recordId,
+      quotation_number: 'SYS-STUDIO-EXPENSES',
+      user_id: ws,
+      status: 'confirmed',
+      client: { name: 'Studio Expenses Registry', phone: '', quotationDate: new Date().toISOString(), eventDates: '' },
+      events: [],
+      inclusions: [],
+      payment: { grandTotal: 0, advanceReceived: 0, advanceType: 'fixed', balancePayable: 0 },
+      full_data: { isSystemRecord: true, expenses: updatedList },
+      updated_at: new Date().toISOString(),
+    });
+
+  if (error) {
+    console.error('Error deleting expense in Supabase:', error);
+    throw new DatabaseUnavailableError('Failed to delete expense in Supabase');
   }
 
   return updatedList;
@@ -1764,14 +1888,17 @@ export async function saveClientReviewsToDb(reviews: ClientStory[]): Promise<Cli
     updated_at: now,
   };
 
+  let writeSucceeded = false;
   try {
     const { error } = await supabase
       .from('quotations')
       .upsert(dbPayload, { onConflict: 'id' });
 
-    if (error && SUPABASE_URL && SUPABASE_KEY) {
+    if (!error) {
+      writeSucceeded = true;
+    } else if (SUPABASE_URL && SUPABASE_KEY) {
       console.error('Supabase SDK upsert error for reviews, falling back to REST:', error);
-      await fetch(`${SUPABASE_URL}/rest/v1/quotations?on_conflict=id`, {
+      const restRes = await fetchWithTimeout(`${SUPABASE_URL}/rest/v1/quotations?on_conflict=id`, {
         method: 'POST',
         headers: {
           apikey: SUPABASE_KEY,
@@ -1781,9 +1908,14 @@ export async function saveClientReviewsToDb(reviews: ClientStory[]): Promise<Cli
         },
         body: JSON.stringify(dbPayload),
       });
+      if (restRes.ok) writeSucceeded = true;
     }
   } catch (e) {
     console.error('Error saving client reviews to Supabase:', e);
+  }
+
+  if (!writeSucceeded) {
+    throw new DatabaseUnavailableError('Failed to save client reviews to Supabase');
   }
 
   return normalizedReviews;

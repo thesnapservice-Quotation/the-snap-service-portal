@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { Quotation } from '@/lib/types';
-import { getQuotationFromDb, saveQuotationToDb, deleteQuotationFromDb } from '@/lib/server-db';
+import { getQuotationFromDb, saveQuotationToDb, deleteQuotationFromDb, DatabaseUnavailableError } from '@/lib/server-db';
 import { isQuotationExpired } from '@/lib/utils';
 
 export const dynamic = 'force-dynamic';
@@ -33,8 +33,9 @@ export async function GET(
     }
 
     return NextResponse.json({ error: 'Quotation not found' }, { status: 404, headers: NO_CACHE_HEADERS });
-  } catch {
-    return NextResponse.json({ error: 'Database lookup failed' }, { status: 500, headers: NO_CACHE_HEADERS });
+  } catch (err) {
+    const status = err instanceof DatabaseUnavailableError ? 503 : 500;
+    return NextResponse.json({ error: 'Database lookup failed', dbOffline: status === 503 }, { status, headers: NO_CACHE_HEADERS });
   }
 }
 
@@ -57,8 +58,9 @@ export async function POST(
 
     const saved = await saveQuotationToDb(toSave);
     return NextResponse.json({ success: true, quotation: saved }, { headers: NO_CACHE_HEADERS });
-  } catch {
-    return NextResponse.json({ error: 'Failed to update quotation in database' }, { status: 500, headers: NO_CACHE_HEADERS });
+  } catch (err) {
+    const status = err instanceof DatabaseUnavailableError ? 503 : 500;
+    return NextResponse.json({ error: 'Failed to update quotation in database', dbOffline: status === 503 }, { status, headers: NO_CACHE_HEADERS });
   }
 }
 
@@ -90,8 +92,9 @@ export async function PATCH(
 
     const saved = await saveQuotationToDb(merged);
     return NextResponse.json({ success: true, quotation: saved }, { headers: NO_CACHE_HEADERS });
-  } catch {
-    return NextResponse.json({ error: 'Failed to patch quotation in database' }, { status: 500, headers: NO_CACHE_HEADERS });
+  } catch (err) {
+    const status = err instanceof DatabaseUnavailableError ? 503 : 500;
+    return NextResponse.json({ error: 'Failed to patch quotation in database', dbOffline: status === 503 }, { status, headers: NO_CACHE_HEADERS });
   }
 }
 
@@ -107,7 +110,8 @@ export async function DELETE(
 
     await deleteQuotationFromDb(id);
     return NextResponse.json({ success: true }, { headers: NO_CACHE_HEADERS });
-  } catch {
-    return NextResponse.json({ error: 'Failed to delete quotation from database' }, { status: 500, headers: NO_CACHE_HEADERS });
+  } catch (err) {
+    const status = err instanceof DatabaseUnavailableError ? 503 : 500;
+    return NextResponse.json({ error: 'Failed to delete quotation from database', dbOffline: status === 503 }, { status, headers: NO_CACHE_HEADERS });
   }
 }
