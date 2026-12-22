@@ -6,10 +6,32 @@ if (typeof window !== 'undefined') {
   throw new Error('Security Violation: Supabase server client cannot be loaded in a browser/client environment.');
 }
 
+const DEFAULT_SUPABASE_URL = 'https://kwrliixcdmjyuurjucrc.supabase.co';
+const DEFAULT_SUPABASE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imt3cmxpaXhjZG1qeXV1cmp1Y3JjIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImlhdCI6MTc5MTkxMzM3NiwiZXhwIjoyMTA3NDg5Mzc2fQ.VNoM0lFKOjsAoITMI40B7XSKc3tVDxX4MO_k7dln5jI';
+
+function decodeJwtRef(token: string): string | null {
+  try {
+    if (!token.startsWith('eyJ')) return null;
+    const parts = token.split('.');
+    if (parts.length < 2) return null;
+    const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+    const json = typeof atob === 'function'
+      ? atob(padded)
+      : Buffer.from(padded, 'base64').toString('utf8');
+    const payload = JSON.parse(json) as { ref?: unknown };
+    return typeof payload.ref === 'string' ? payload.ref : null;
+  } catch {
+    return null;
+  }
+}
+
 const rawUrl = (process.env.NEXT_PUBLIC_SUPABASE_URL || process.env.SUPABASE_URL || '').trim();
-const SUPABASE_URL = (rawUrl && !rawUrl.startsWith('eyJ') && rawUrl.includes('supabase.co'))
+export const SUPABASE_URL = (rawUrl && !rawUrl.startsWith('eyJ') && rawUrl.includes('supabase.co'))
   ? (rawUrl.startsWith('http') ? rawUrl : `https://${rawUrl}`).replace(/\/$/, '')
-  : 'https://zlgbdvanylvooadkfipx.supabase.co';
+  : DEFAULT_SUPABASE_URL;
+
+const targetProjectRef = SUPABASE_URL.replace(/^https?:\/\//, '').split('.')[0];
 
 const rawKey = (
   process.env.SUPABASE_SERVICE_ROLE_KEY ||
@@ -18,8 +40,14 @@ const rawKey = (
   process.env.SUPABASE_KEY ||
   (rawUrl.startsWith('eyJ') ? rawUrl : '')
 ).trim();
-const DEFAULT_SUPABASE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InpsZ2JkdmFueWx2b29hZGtmaXB4Iiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImlhdCI6MTc5Mjc1MDY4OSwiZXhwIjoyMTA4MzI2Njg5fQ.AWS1wWwpfeU72l0hzrsPAROx78tqlKiIk5aLqq6ZlG4';
-const SUPABASE_KEY = (rawKey && rawKey !== '[SENSITIVE]') ? rawKey : DEFAULT_SUPABASE_KEY;
+const envKeyRef = rawKey ? decodeJwtRef(rawKey) : null;
+export const SUPABASE_KEY = (
+  rawKey &&
+  rawKey !== '[SENSITIVE]' &&
+  (!envKeyRef || envKeyRef === targetProjectRef)
+)
+  ? rawKey
+  : DEFAULT_SUPABASE_KEY;
 
 const SUPABASE_FETCH_TIMEOUT_MS = 10000;
 

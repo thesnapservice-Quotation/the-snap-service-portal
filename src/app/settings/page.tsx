@@ -3110,7 +3110,7 @@ export default function SettingsPage() {
                     </span>
                   </div>
                   <p className="text-xs text-slate-500 mt-0.5">
-                    Target Table: <code className="font-mono bg-slate-100 px-1.5 py-0.5 rounded text-[#0D4F4F] font-bold">public.quotations</code> | Endpoint: <code className="font-mono bg-slate-100 px-1.5 py-0.5 rounded text-slate-700">lwsmgogcxngolukwqnjj.supabase.co</code>
+                    Target Table: <code className="font-mono bg-slate-100 px-1.5 py-0.5 rounded text-[#0D4F4F] font-bold">public.quotations</code> | Endpoint: <code className="font-mono bg-slate-100 px-1.5 py-0.5 rounded text-slate-700">kwrliixcdmjyuurjucrc.supabase.co</code>
                   </p>
                 </div>
               </div>
