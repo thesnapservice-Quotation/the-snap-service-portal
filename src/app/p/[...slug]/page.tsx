@@ -5,7 +5,7 @@ import { useParams, useSearchParams } from 'next/navigation';
 import { Quotation, AppSettings, PaymentTransaction, QuotationVariation } from '@/lib/types';
 import { storage } from '@/lib/storage';
 import { apiFetchQuotationById, apiFetchPublicQuotation, apiSaveQuotation, apiFetchSettings } from '@/lib/api-client';
-import { decompactQuotationData, decodeQuotationData, formatCurrency, formatWhatsAppPhone, getQuotationSecurityPin, calculatePaymentMilestones, getTodayDateString, isQuotationExpired, mergeVariationIntoQuotation, formatQuotationEventsDateRange } from '@/lib/utils';
+import { decompactQuotationData, decodeQuotationData, formatCurrency, formatWhatsAppPhone, getQuotationSecurityPin, calculatePaymentMilestones, normalizePaymentSchedule, getTodayDateString, isQuotationExpired, mergeVariationIntoQuotation, formatQuotationEventsDateRange } from '@/lib/utils';
 import { generateSecureId } from '@/lib/crypto';
 import { QuotationPreview } from '@/components/quotation/quotation-preview';
 import { ClientVariationSelector } from '@/components/portal/client-variation-selector';
@@ -139,7 +139,8 @@ function ShortClientPortalContent() {
 
   const handleSelectVariation = (v: QuotationVariation) => {
     setActiveVariationId(v.id);
-    const initialAdv = v.payment.clientProposedAdvance || (v.payment.advanceReceived > 0 ? v.payment.advanceReceived : Math.round((v.payment.grandTotal || 0) * 0.5));
+    const plannedAdv = calculatePaymentMilestones(v.payment.grandTotal || 0, 0, normalizePaymentSchedule(v.payment)).plannedStage1Amount;
+    const initialAdv = v.payment.clientProposedAdvance || (v.payment.advanceReceived > 0 ? v.payment.advanceReceived : plannedAdv);
     setCustomAdvanceAmount(initialAdv);
   };
 
@@ -153,7 +154,8 @@ function ShortClientPortalContent() {
 
   const handleOpenModal = () => {
     if (displayQuotation) {
-      const initialAdv = displayQuotation.payment.clientProposedAdvance || (displayQuotation.payment.advanceReceived > 0 ? displayQuotation.payment.advanceReceived : Math.round((displayQuotation.payment.grandTotal || 0) * 0.5));
+      const plannedAdv = calculatePaymentMilestones(displayQuotation.payment.grandTotal || 0, 0, normalizePaymentSchedule(displayQuotation.payment)).plannedStage1Amount;
+      const initialAdv = displayQuotation.payment.clientProposedAdvance || (displayQuotation.payment.advanceReceived > 0 ? displayQuotation.payment.advanceReceived : plannedAdv);
       setCustomAdvanceAmount(initialAdv);
       const existingTx = displayQuotation.payment?.transactions || [];
       const portalTx = existingTx.find(t => t.recordedBy === 'Client Portal (Online Confirmation)' || t.id.startsWith('tx-portal-'));
@@ -173,7 +175,8 @@ function ShortClientPortalContent() {
     try {
       const currentActiveQuote = displayQuotation || quotation;
       const grandTotal = currentActiveQuote.payment?.grandTotal || 0;
-      const proposed = customAdvanceAmount !== '' ? Number(customAdvanceAmount) : (currentActiveQuote.payment?.clientProposedAdvance || Math.round(grandTotal * 0.5));
+      const plannedAdv = calculatePaymentMilestones(grandTotal, 0, normalizePaymentSchedule(currentActiveQuote.payment)).plannedStage1Amount;
+      const proposed = customAdvanceAmount !== '' ? Number(customAdvanceAmount) : (currentActiveQuote.payment?.clientProposedAdvance || plannedAdv);
 
       // Keep real verified transactions only — do NOT fabricate fake ledger entries
       const existingTx = currentActiveQuote.payment?.transactions || [];
@@ -297,10 +300,11 @@ function ShortClientPortalContent() {
     ? (Number(customAdvanceAmount) || 0)
     : (displayQuotation.payment.clientProposedAdvance ?? displayQuotation.payment.advanceReceived ?? 0);
 
+  const portalSchedule = normalizePaymentSchedule(displayQuotation.payment);
   const portalMilestones = calculatePaymentMilestones(
     displayQuotation.payment.grandTotal,
     effectiveAdv,
-    displayQuotation.payment.advancePercentage
+    portalSchedule
   );
 
   const proposedAdv = effectiveAdv > 0 ? effectiveAdv : portalMilestones.stage1Amount;
@@ -633,10 +637,10 @@ function ShortClientPortalContent() {
                         {paymentMethod === 'cash' ? 'Cash Advance (PKR)' : 'Advance to Transfer (PKR)'}
                       </span>
                       <span className="text-[10px] text-slate-500 font-normal">
-                        Total: {formatCurrency(quotation.payment.grandTotal)}
-                        {quotation.payment.discount && quotation.payment.discount > 0 ? (
+                        Total: {formatCurrency(displayQuotation.payment.grandTotal)}
+                        {displayQuotation.payment.discount && displayQuotation.payment.discount > 0 ? (
                           <span className="text-emerald-700 font-bold ml-1">
-                            (Saved {formatCurrency(quotation.payment.discount)})
+                            (Saved {formatCurrency(displayQuotation.payment.discount)})
                           </span>
                         ) : null}
                       </span>
@@ -648,7 +652,7 @@ function ShortClientPortalContent() {
                         type="number"
                         inputMode="numeric"
                         min="1000"
-                        max={quotation.payment.grandTotal}
+                        max={displayQuotation.payment.grandTotal}
                         value={customAdvanceAmount}
                         onChange={(e) => setCustomAdvanceAmount(e.target.value ? Number(e.target.value) : '')}
                         className="w-full pl-9 pr-3 py-1.5 bg-white border border-slate-200 rounded-lg font-bold text-slate-900 text-base sm:text-sm focus:ring-1 focus:ring-[#0D4F4F] focus:border-[#0D4F4F] outline-hidden transition-all"
@@ -657,8 +661,8 @@ function ShortClientPortalContent() {
                     </div>
 
                     <div className="flex items-center justify-between text-[9px] text-slate-500 font-medium">
-                      <span>Standard 50%: {formatCurrency(Math.round(quotation.payment.grandTotal * 0.5))}</span>
-                      <span>Remaining: {formatCurrency(Math.max(0, quotation.payment.grandTotal - (Number(customAdvanceAmount) || 0)))}</span>
+                      <span>Standard {portalSchedule.advancePct}%: {formatCurrency(portalMilestones.plannedStage1Amount)}</span>
+                      <span>Remaining: {formatCurrency(Math.max(0, displayQuotation.payment.grandTotal - (Number(customAdvanceAmount) || 0)))}</span>
                     </div>
                   </div>
 

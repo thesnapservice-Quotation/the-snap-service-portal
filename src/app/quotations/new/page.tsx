@@ -8,7 +8,13 @@ import { useSettings } from '@/hooks/use-settings';
 import { useServices } from '@/hooks/use-services';
 import { useAuth } from '@/hooks/use-auth';
 import { storage } from '@/lib/storage';
-import { getTodayDateString, sortEventsInSequence } from '@/lib/utils';
+import {
+  getTodayDateString,
+  sortEventsInSequence,
+  normalizePaymentSchedule,
+  isSamePaymentSchedule,
+  syncTermsWithPaymentSchedule,
+} from '@/lib/utils';
 import { generateSecureId, generateRandomNumericId } from '@/lib/crypto';
 import { DEFAULT_INCLUSIONS } from '@/lib/defaults';
 import { apiFetchQuotationById } from '@/lib/api-client';
@@ -373,7 +379,16 @@ function NewQuotationContent() {
                   .reduce((sum, inc) => sum + (inc.price || 0) * (inc.quantity || 1), 0))
             }
             grandTotal={quotation.payment.grandTotal}
-            onChange={(payment) => setQuotation((prev) => ({ ...prev, payment }))}
+            onChange={(payment) =>
+              setQuotation((prev) => {
+                const prevSchedule = normalizePaymentSchedule(prev.payment);
+                const nextSchedule = normalizePaymentSchedule(payment);
+                const termsAndConditions = isSamePaymentSchedule(prevSchedule, nextSchedule)
+                  ? prev.termsAndConditions
+                  : syncTermsWithPaymentSchedule(prev.termsAndConditions, nextSchedule);
+                return { ...prev, payment, termsAndConditions };
+              })
+            }
           />
         </div>
 

@@ -2,7 +2,16 @@
 
 import React from 'react';
 import { Quotation, AppSettings, EventItem } from '@/lib/types';
-import { formatCurrency, formatDate, sortEventsInSequence, calculatePaymentMilestones, formatEventTiming, formatQuotationEventsDateRange } from '@/lib/utils';
+import {
+  formatCurrency,
+  formatDate,
+  sortEventsInSequence,
+  calculatePaymentMilestones,
+  normalizePaymentSchedule,
+  syncTermsWithPaymentSchedule,
+  formatEventTiming,
+  formatQuotationEventsDateRange,
+} from '@/lib/utils';
 import { 
   User, 
   Calendar, 
@@ -242,12 +251,40 @@ export function QuotationPreview({ quotation, settings, previewRef }: QuotationP
   // Auto-sort events chronologically (Engagement -> Nikkah -> Ubtan/Mayun -> Mehndi -> Barat -> Walima -> Couple Shoot)
   const sortedEvents = sortEventsInSequence(events);
 
-  // Dynamic 3-stage milestone schedule with unpaid advance redistribution
+  // Dynamic milestone schedule with configurable split and unpaid advance redistribution
+  const activeSchedule = normalizePaymentSchedule(payment);
   const milestones = calculatePaymentMilestones(
     payment.grandTotal,
     payment.advanceReceived,
-    payment.advancePercentage
+    activeSchedule
   );
+  const resolvedTerms = syncTermsWithPaymentSchedule(termsAndConditions, activeSchedule);
+  const milestoneCards = [
+    (milestones.stage1Pct > 0 || milestones.stage1Amount > 0) && {
+      key: 'stage1',
+      icon: Wallet,
+      label: `${milestones.stage1Pct}% ADVANCE TO CONFIRM BOOKING`,
+      amount: milestones.stage1Amount,
+    },
+    (milestones.stage2Pct > 0 || milestones.stage2Amount > 0) && {
+      key: 'stage2',
+      icon: Calendar,
+      label: `${milestones.stage2Pct}% AFTER EVENT COMPLETION`,
+      amount: milestones.stage2Amount,
+    },
+    (milestones.stage3Pct > 0 || milestones.stage3Amount > 0) && {
+      key: 'stage3',
+      icon: PackageCheck,
+      label: `${milestones.stage3Pct}% BEFORE FINAL DELIVERY`,
+      amount: milestones.stage3Amount,
+    },
+  ].filter((card): card is { key: string; icon: typeof Wallet; label: string; amount: number } => Boolean(card));
+  const milestoneGridCols =
+    milestoneCards.length <= 1
+      ? 'sm:grid-cols-1'
+      : milestoneCards.length === 2
+        ? 'sm:grid-cols-2'
+        : 'sm:grid-cols-3';
 
   const hasAdvance = payment.advanceReceived > 0;
   const activeVar = quotation.variations && quotation.selectedVariationId
@@ -512,46 +549,24 @@ export function QuotationPreview({ quotation, settings, previewRef }: QuotationP
             );
           })()}
 
-          {/* 3-STAGE MILESTONE PAYMENT PLAN ROW */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 mt-2 text-center text-xs">
-            {/* Stage 1: 50% Advance to confirm booking */}
-            <div className="bg-white p-2 rounded-xl sm:rounded-2xl border border-[#E5E0D5] shadow-2xs flex items-center gap-2">
-              <div className="w-7 h-7 rounded-full bg-[#0D4F4F] text-white flex items-center justify-center shrink-0">
-                <Wallet className="w-3.5 h-3.5 text-[#D4AF37]" />
-              </div>
-              <div className="text-left">
-                <span className="text-[8px] sm:text-[8.5px] text-slate-400 font-bold block uppercase">50% ADVANCE TO CONFIRM BOOKING</span>
-                <span className="font-bold text-[#0D4F4F] text-xs">
-                  {formatCurrency(milestones.stage1Amount)}
-                </span>
-              </div>
-            </div>
-
-            {/* Stage 2: 25% After event completion */}
-            <div className="bg-white p-2 rounded-xl sm:rounded-2xl border border-[#E5E0D5] shadow-2xs flex items-center gap-2">
-              <div className="w-7 h-7 rounded-full bg-[#0D4F4F] text-white flex items-center justify-center shrink-0">
-                <Calendar className="w-3.5 h-3.5 text-[#D4AF37]" />
-              </div>
-              <div className="text-left">
-                <span className="text-[8px] sm:text-[8.5px] text-slate-400 font-bold block uppercase">25% AFTER EVENT COMPLETION</span>
-                <span className="font-bold text-[#0D4F4F] text-xs">
-                  {formatCurrency(milestones.stage2Amount)}
-                </span>
-              </div>
-            </div>
-
-            {/* Stage 3: 25% Before final delivery */}
-            <div className="bg-white p-2 rounded-xl sm:rounded-2xl border border-[#E5E0D5] shadow-2xs flex items-center gap-2">
-              <div className="w-7 h-7 rounded-full bg-[#0D4F4F] text-white flex items-center justify-center shrink-0">
-                <PackageCheck className="w-3.5 h-3.5 text-[#D4AF37]" />
-              </div>
-              <div className="text-left">
-                <span className="text-[8px] sm:text-[8.5px] text-slate-400 font-bold block uppercase">25% BEFORE FINAL DELIVERY</span>
-                <span className="font-bold text-[#0D4F4F] text-xs">
-                  {formatCurrency(milestones.stage3Amount)}
-                </span>
-              </div>
-            </div>
+          {/* MILESTONE PAYMENT PLAN ROW */}
+          <div className={`grid grid-cols-1 ${milestoneGridCols} gap-2 mt-2 text-center text-xs`}>
+            {milestoneCards.map((card) => {
+              const IconComp = card.icon;
+              return (
+                <div key={card.key} className="bg-white p-2 rounded-xl sm:rounded-2xl border border-[#E5E0D5] shadow-2xs flex items-center gap-2">
+                  <div className="w-7 h-7 rounded-full bg-[#0D4F4F] text-white flex items-center justify-center shrink-0">
+                    <IconComp className="w-3.5 h-3.5 text-[#D4AF37]" />
+                  </div>
+                  <div className="text-left">
+                    <span className="text-[8px] sm:text-[8.5px] text-slate-400 font-bold block uppercase">{card.label}</span>
+                    <span className="font-bold text-[#0D4F4F] text-xs">
+                      {formatCurrency(card.amount)}
+                    </span>
+                  </div>
+                </div>
+              );
+            })}
           </div>
         </div>
 
@@ -670,7 +685,7 @@ export function QuotationPreview({ quotation, settings, previewRef }: QuotationP
                 TERMS & CONDITIONS
               </h4>
               <ul className="space-y-1 text-[10px] text-slate-700 font-medium">
-                {termsAndConditions.map((term, i) => (
+                {resolvedTerms.map((term, i) => (
                   <li key={i} className="flex items-start gap-1.5">
                     <span className="text-[#0D4F4F] font-bold">•</span>
                     <span>{term}</span>

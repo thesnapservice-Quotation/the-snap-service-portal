@@ -93,6 +93,15 @@ export interface ClientDetails {
 
 export type PaymentMethod = 'cash' | 'bank_transfer' | 'online' | 'cheque' | 'other';
 
+export type PaymentScheduleMode = 'standard' | '50_50' | '25_75' | 'custom';
+
+export interface PaymentScheduleSplit {
+  mode: PaymentScheduleMode;
+  advancePct: number;        // Stage 1: % Advance to Confirm Booking
+  afterEventPct: number;     // Stage 2: % After Event Completion
+  beforeDeliveryPct: number; // Stage 3: % Before Final Delivery
+}
+
 export interface PaymentTransaction {
   id: string;
   date: string; // YYYY-MM-DD format (e.g. "2026-08-23")
@@ -114,6 +123,7 @@ export interface PaymentDetails {
   advanceReceived: number;
   advanceType: 'fixed' | 'percentage';
   advancePercentage?: number;
+  paymentSchedule?: PaymentScheduleSplit; // Configurable 3-stage split; defaults to 50/25/25 standard
   balancePayable: number;
   transactions?: PaymentTransaction[]; // Live ledger payment history
   clientProposedAdvance?: number; // Custom advance entered by client on portal link

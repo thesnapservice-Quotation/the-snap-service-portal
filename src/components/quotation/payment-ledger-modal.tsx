@@ -4,7 +4,7 @@ import React, { useState, useEffect } from 'react';
 import { Quotation, PaymentTransaction, PaymentMethod } from '@/lib/types';
 import { storage } from '@/lib/storage';
 import { apiSaveQuotation } from '@/lib/api-client';
-import { formatCurrency, getTodayDateString } from '@/lib/utils';
+import { formatCurrency, getTodayDateString, normalizePaymentSchedule } from '@/lib/utils';
 import { generateSecureId } from '@/lib/crypto';
 import { 
   X, 
@@ -61,6 +61,9 @@ export function PaymentLedgerModal({
   if (!isOpen) return null;
 
   const grandTotal = quotation.payment?.grandTotal || 0;
+  const activeSchedule = normalizePaymentSchedule(quotation.payment);
+  const plannedAdvPct = activeSchedule.advancePct > 0 ? activeSchedule.advancePct : 50;
+  const plannedAdvAmount = Math.round((grandTotal * plannedAdvPct) / 100);
   const totalPaid = transactions.reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
   const balancePayable = Math.max(0, grandTotal - totalPaid);
 
@@ -390,10 +393,10 @@ export function PaymentLedgerModal({
                   )}
                   <button
                     type="button"
-                    onClick={() => setNewAmount(Math.round(grandTotal * 0.5))}
+                    onClick={() => setNewAmount(plannedAdvAmount)}
                     className="px-2 py-0.5 rounded bg-white hover:bg-slate-200 border text-slate-700 font-semibold"
                   >
-                    50% ({formatCurrency(Math.round(grandTotal * 0.5))})
+                    {plannedAdvPct}% ({formatCurrency(plannedAdvAmount)})
                   </button>
                   <button
                     type="button"

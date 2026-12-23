@@ -1,9 +1,14 @@
 'use client';
 
 import React from 'react';
-import { PaymentDetails } from '@/lib/types';
-import { formatCurrency } from '@/lib/utils';
-import { Wallet, Percent, Banknote, Tag, Sparkles, X, Check, FileText } from 'lucide-react';
+import { PaymentDetails, PaymentScheduleMode, PaymentScheduleSplit } from '@/lib/types';
+import {
+  formatCurrency,
+  normalizePaymentSchedule,
+  calculatePaymentMilestones,
+  PAYMENT_SCHEDULE_PRESETS,
+} from '@/lib/utils';
+import { Wallet, Percent, Banknote, Tag, Sparkles, X, Check, FileText, SlidersHorizontal } from 'lucide-react';
 
 interface PaymentSectionProps {
   payment: PaymentDetails;
@@ -24,6 +29,55 @@ export function PaymentSection({ payment, subtotal: propSubtotal, grandTotal: pr
   const discountType = payment.discountType || 'fixed';
   const discountAmt = Math.min(baseSubtotal, Number(payment.discount) || 0);
   const effectiveGrandTotal = Math.max(0, baseSubtotal - discountAmt);
+  const activeSchedule = normalizePaymentSchedule(payment);
+  const schedulePreview = calculatePaymentMilestones(effectiveGrandTotal, 0, activeSchedule);
+
+  const handleScheduleChange = (nextSchedule: PaymentScheduleSplit) => {
+    onChange({
+      ...payment,
+      paymentSchedule: nextSchedule,
+    });
+  };
+
+  const handleCustomPctChange = (stage: 'advancePct' | 'afterEventPct' | 'beforeDeliveryPct', rawVal: number) => {
+    const val = Math.max(0, Math.min(100, Math.round(Number(rawVal) || 0)));
+    let p1 = activeSchedule.advancePct;
+    let p2 = activeSchedule.afterEventPct;
+    let p3 = activeSchedule.beforeDeliveryPct;
+
+    if (stage === 'advancePct') {
+      p1 = val;
+      if (p1 + p3 > 100) {
+        p3 = 100 - p1;
+        p2 = 0;
+      } else {
+        p2 = 100 - p1 - p3;
+      }
+    } else if (stage === 'afterEventPct') {
+      p2 = val;
+      if (p1 + p2 > 100) {
+        p1 = 100 - p2;
+        p3 = 0;
+      } else {
+        p3 = 100 - p1 - p2;
+      }
+    } else {
+      p3 = val;
+      if (p1 + p3 > 100) {
+        p1 = 100 - p3;
+        p2 = 0;
+      } else {
+        p2 = 100 - p1 - p3;
+      }
+    }
+
+    handleScheduleChange({
+      mode: 'custom',
+      advancePct: p1,
+      afterEventPct: p2,
+      beforeDeliveryPct: p3,
+    });
+  };
 
   // Toggle Fixed vs Percentage for Discount
   const handleDiscountTypeChange = (type: 'fixed' | 'percentage') => {
@@ -404,6 +458,144 @@ export function PaymentSection({ payment, subtotal: propSubtotal, grandTotal: pr
           <p className="text-[10.5px] text-slate-500 italic">
             * Yeh note quotation preview mein Grand Total ke theek neechy tab hi show hoga jab aap ismein kuch likhenge. Agar khali rakhenge toh kuch bhi show nahi hoga.
           </p>
+        </div>
+
+        {/* Payment Mode / Milestone Split Selector */}
+        <div className="bg-white border border-slate-200 rounded-xl p-3.5 shadow-2xs space-y-2.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label className="font-bold text-xs text-[#0D4F4F] flex items-center gap-1.5">
+              <SlidersHorizontal className="w-3.5 h-3.5 text-[#D4AF37]" />
+              Payment Mode (Milestone Split):
+            </label>
+            <span className="px-2 py-0.5 rounded-full bg-[#0D4F4F]/10 text-[#0D4F4F] font-mono font-bold text-[10.5px]">
+              {activeSchedule.advancePct}% / {activeSchedule.afterEventPct}%
+              {activeSchedule.beforeDeliveryPct > 0 ? ` / ${activeSchedule.beforeDeliveryPct}%` : ''}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+            {(['standard', '50_50', '25_75'] as Exclude<PaymentScheduleMode, 'custom'>[]).map((presetKey) => {
+              const preset = PAYMENT_SCHEDULE_PRESETS[presetKey];
+              const isSelected = activeSchedule.mode === presetKey;
+              return (
+                <button
+                  key={presetKey}
+                  type="button"
+                  onClick={() => handleScheduleChange({ ...preset.schedule })}
+                  className={`p-2 rounded-lg border text-left transition-all cursor-pointer ${
+                    isSelected
+                      ? 'bg-[#0D4F4F] text-white border-[#0D4F4F] shadow-xs'
+                      : 'bg-slate-50/70 hover:bg-slate-100 text-slate-700 border-slate-200'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-1">
+                    <span className={`font-bold text-[11px] ${isSelected ? 'text-[#D4AF37]' : 'text-[#0D4F4F]'}`}>
+                      {preset.shortLabel}
+                    </span>
+                    {presetKey === 'standard' && (
+                      <span
+                        className={`text-[9px] px-1.5 py-0.2 rounded-full font-bold uppercase ${
+                          isSelected ? 'bg-white/15 text-white' : 'bg-amber-100 text-amber-800'
+                        }`}
+                      >
+                        Default
+                      </span>
+                    )}
+                  </div>
+                  <span className={`block text-[9.5px] mt-0.5 leading-tight ${isSelected ? 'text-slate-200' : 'text-slate-500'}`}>
+                    {preset.hint}
+                  </span>
+                </button>
+              );
+            })}
+
+            <button
+              type="button"
+              onClick={() =>
+                handleScheduleChange({
+                  ...activeSchedule,
+                  mode: 'custom',
+                })
+              }
+              className={`p-2 rounded-lg border text-left transition-all cursor-pointer ${
+                activeSchedule.mode === 'custom'
+                  ? 'bg-[#0D4F4F] text-white border-[#0D4F4F] shadow-xs'
+                  : 'bg-slate-50/70 hover:bg-slate-100 text-slate-700 border-slate-200'
+              }`}
+            >
+              <span className={`font-bold text-[11px] block ${activeSchedule.mode === 'custom' ? 'text-[#D4AF37]' : 'text-[#0D4F4F]'}`}>
+                Custom (%)
+              </span>
+              <span className={`block text-[9.5px] mt-0.5 leading-tight ${activeSchedule.mode === 'custom' ? 'text-slate-200' : 'text-slate-500'}`}>
+                Set manual % split
+              </span>
+            </button>
+          </div>
+
+          {activeSchedule.mode === 'custom' && (
+            <div className="grid grid-cols-3 gap-2 pt-1.5 border-t border-slate-100">
+              <div>
+                <label className="block text-[10px] font-semibold text-slate-500 mb-1">Advance %</label>
+                <div className="relative">
+                  <input
+                    type="number"
+                    min="0"
+                    max="100"
+                    value={activeSchedule.advancePct}
+                    onChange={(e) => handleCustomPctChange('advancePct', parseFloat(e.target.value))}
+                    className="w-full px-2.5 py-1.5 pr-6 border border-slate-300 rounded-lg font-bold text-xs text-[#0D4F4F] focus:ring-2 focus:ring-[#0D4F4F] focus:outline-none"
+                  />
+                  <span className="absolute right-2 top-1.5 text-[10px] font-bold text-slate-400">%</span>
+                </div>
+              </div>
+              <div>
+                <label className="block text-[10px] font-semibold text-slate-500 mb-1">After Event %</label>
+                <div className="relative">
+                  <input
+                    type="number"
+                    min="0"
+                    max="100"
+                    value={activeSchedule.afterEventPct}
+                    onChange={(e) => handleCustomPctChange('afterEventPct', parseFloat(e.target.value))}
+                    className="w-full px-2.5 py-1.5 pr-6 border border-slate-300 rounded-lg font-bold text-xs text-[#0D4F4F] focus:ring-2 focus:ring-[#0D4F4F] focus:outline-none"
+                  />
+                  <span className="absolute right-2 top-1.5 text-[10px] font-bold text-slate-400">%</span>
+                </div>
+              </div>
+              <div>
+                <label className="block text-[10px] font-semibold text-slate-500 mb-1">Final Delivery %</label>
+                <div className="relative">
+                  <input
+                    type="number"
+                    min="0"
+                    max="100"
+                    value={activeSchedule.beforeDeliveryPct}
+                    onChange={(e) => handleCustomPctChange('beforeDeliveryPct', parseFloat(e.target.value))}
+                    className="w-full px-2.5 py-1.5 pr-6 border border-slate-300 rounded-lg font-bold text-xs text-[#0D4F4F] focus:ring-2 focus:ring-[#0D4F4F] focus:outline-none"
+                  />
+                  <span className="absolute right-2 top-1.5 text-[10px] font-bold text-slate-400">%</span>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Planned Split Preview Strip */}
+          <div className="bg-[#FAF9F6] border border-[#E5E0D5] rounded-lg px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-2 text-[10.5px] text-slate-600">
+            <span>
+              <strong className="text-[#0D4F4F]">{schedulePreview.stage1Pct}% Booking:</strong>{' '}
+              {formatCurrency(schedulePreview.plannedStage1Amount)}
+            </span>
+            <span>
+              <strong className="text-[#0D4F4F]">{schedulePreview.stage2Pct}% After Event:</strong>{' '}
+              {formatCurrency(schedulePreview.plannedStage2Amount)}
+            </span>
+            {schedulePreview.stage3Pct > 0 && (
+              <span>
+                <strong className="text-[#0D4F4F]">{schedulePreview.stage3Pct}% Final Delivery:</strong>{' '}
+                {formatCurrency(schedulePreview.plannedStage3Amount)}
+              </span>
+            )}
+          </div>
         </div>
 
         {/* Advance Received Inputs */}

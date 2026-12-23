@@ -1,6 +1,6 @@
 import { clsx, type ClassValue } from 'clsx';
 import { twMerge } from 'tailwind-merge';
-import { Quotation, EventItem, Service, QuotationVariation } from './types';
+import { Quotation, EventItem, Service, QuotationVariation, PaymentDetails, PaymentScheduleMode, PaymentScheduleSplit } from './types';
 import { generateSecureId } from './crypto';
 import { DEFAULT_SERVICES } from './defaults';
 
@@ -806,6 +806,7 @@ export function compactQuotationData(q: Quotation): string {
         q.payment?.advanceReceived || 0,
         q.payment?.balancePayable || 0,
         q.payment?.advanceType || 'fixed',
+        ...(q.payment?.paymentSchedule ? [q.payment.paymentSchedule] : []),
       ],
       t: q.termsAndConditions || [],
       k: (q.inclusions || []).map((inc) => [
@@ -875,6 +876,7 @@ export function decompactQuotationData(str: string): Quotation | null {
         advanceReceived: o.m?.[1] || 0,
         balancePayable: o.m?.[2] || 0,
         advanceType: o.m?.[3] || 'fixed',
+        ...(o.m?.[4] ? { paymentSchedule: o.m[4] as PaymentScheduleSplit } : {}),
       },
       termsAndConditions: o.t || [],
       inclusions: ((o.k || []) as RawInclusionTuple[]).map((kArr) => ({
@@ -993,71 +995,212 @@ export function generateWhatsAppShareUrl(quotation: Quotation, originUrl?: strin
 }
 
 export interface PaymentMilestones {
-  stage1Amount: number; // 50% Advance to confirm booking
-  stage2Amount: number; // 25% After event completion
-  stage3Amount: number; // 25% Before final delivery
+  stage1Amount: number;
+  stage2Amount: number;
+  stage3Amount: number;
+  stage1Pct: number;
+  stage2Pct: number;
+  stage3Pct: number;
+  plannedStage1Amount: number;
+  plannedStage2Amount: number;
+  plannedStage3Amount: number;
   grandTotal: number;
   advancePaid: number;
   balancePayable: number;
 }
 
+export const DEFAULT_PAYMENT_SCHEDULE: PaymentScheduleSplit = {
+  mode: 'standard',
+  advancePct: 50,
+  afterEventPct: 25,
+  beforeDeliveryPct: 25,
+};
+
+export const PAYMENT_SCHEDULE_PRESETS: Record<
+  Exclude<PaymentScheduleMode, 'custom'>,
+  { label: string; shortLabel: string; hint: string; schedule: PaymentScheduleSplit }
+> = {
+  standard: {
+    label: 'Standard (50% / 25% / 25%)',
+    shortLabel: '50% / 25% / 25%',
+    hint: 'Default Studio Plan',
+    schedule: DEFAULT_PAYMENT_SCHEDULE,
+  },
+  '50_50': {
+    label: '50% Adv + 50% After Event',
+    shortLabel: '50% / 50%',
+    hint: 'Remaining all after event',
+    schedule: { mode: '50_50', advancePct: 50, afterEventPct: 50, beforeDeliveryPct: 0 },
+  },
+  '25_75': {
+    label: '25% Adv + 75% After Event',
+    shortLabel: '25% / 75%',
+    hint: 'Lower advance, balance after event',
+    schedule: { mode: '25_75', advancePct: 25, afterEventPct: 75, beforeDeliveryPct: 0 },
+  },
+};
+
 /**
- * Calculates 3-Stage Milestone Payment Schedule with dynamic redistribution:
- * - Baseline: 50% Advance, 25% After Event, 25% Before Final Delivery
- * - If client pays less than planned advance, unpaid advance is moved to Stage 2 (After Event Completion)
- * - Stage 3 (Before Final Delivery) remains exactly 25%
- * - Sum of Stage 1 + Stage 2 + Stage 3 always strictly equals Grand Total
+ * Normalizes a quotation's payment schedule, defaulting to the studio standard (50 / 25 / 25).
+ */
+export function normalizePaymentSchedule(payment?: Partial<PaymentDetails> | null): PaymentScheduleSplit {
+  const raw = payment?.paymentSchedule;
+  if (!raw) return DEFAULT_PAYMENT_SCHEDULE;
+
+  const p1 = Number(raw.advancePct);
+  const p2 = Number(raw.afterEventPct);
+  const p3 = Number(raw.beforeDeliveryPct);
+  if (
+    Number.isFinite(p1) && Number.isFinite(p2) && Number.isFinite(p3) &&
+    p1 >= 0 && p2 >= 0 && p3 >= 0 &&
+    Math.abs(p1 + p2 + p3 - 100) <= 0.01
+  ) {
+    return {
+      mode: raw.mode || 'custom',
+      advancePct: Math.round(p1),
+      afterEventPct: Math.round(p2),
+      beforeDeliveryPct: Math.max(0, 100 - Math.round(p1) - Math.round(p2)),
+    };
+  }
+
+  return DEFAULT_PAYMENT_SCHEDULE;
+}
+
+export function isSamePaymentSchedule(a?: PaymentScheduleSplit | null, b?: PaymentScheduleSplit | null): boolean {
+  const sa = a || DEFAULT_PAYMENT_SCHEDULE;
+  const sb = b || DEFAULT_PAYMENT_SCHEDULE;
+  return (
+    sa.mode === sb.mode &&
+    sa.advancePct === sb.advancePct &&
+    sa.afterEventPct === sb.afterEventPct &&
+    sa.beforeDeliveryPct === sb.beforeDeliveryPct
+  );
+}
+
+const PAYMENT_TERM_LINE_PATTERNS = [
+  /^\d+%\s+advance\s+to\s+confirm\s+booking\.?$/i,
+  /^\d+%\s+after\s+event\s+completion\.?$/i,
+  /^\d+%\s+before\s+final\s+delivery\.?$/i,
+];
+
+/**
+ * Updates standard percentage lines in Terms & Conditions to stay aligned with the chosen payment schedule.
+ */
+export function syncTermsWithPaymentSchedule(
+  terms: string[] | undefined,
+  schedule: PaymentScheduleSplit
+): string[] {
+  const list = Array.isArray(terms) ? terms : [];
+  const firstIdx = list.findIndex((line) => PAYMENT_TERM_LINE_PATTERNS.some((re) => re.test(line.trim())));
+  if (firstIdx === -1) return list;
+
+  const scheduleLines: string[] = [];
+  if (schedule.advancePct > 0) scheduleLines.push(`${schedule.advancePct}% advance to confirm booking.`);
+  if (schedule.afterEventPct > 0) scheduleLines.push(`${schedule.afterEventPct}% after event completion.`);
+  if (schedule.beforeDeliveryPct > 0) scheduleLines.push(`${schedule.beforeDeliveryPct}% before final delivery.`);
+
+  const result: string[] = [];
+  let inserted = false;
+  list.forEach((line, idx) => {
+    const isPaymentLine = PAYMENT_TERM_LINE_PATTERNS.some((re) => re.test(line.trim()));
+    if (isPaymentLine) {
+      if (!inserted && idx === firstIdx) {
+        result.push(...scheduleLines);
+        inserted = true;
+      }
+    } else {
+      result.push(line);
+    }
+  });
+  return result;
+}
+
+/**
+ * Calculates 3-Stage Milestone Payment Schedule with configurable splits and unpaid advance redistribution.
+ * - Default baseline: 50% Advance, 25% After Event, 25% Before Final Delivery
+ * - Stages configured at 0% remain 0 unless no later stage exists
+ * - Sum of stage1Amount + stage2Amount + stage3Amount strictly equals Grand Total (when paid <= total)
  */
 export function calculatePaymentMilestones(
   grandTotal: number,
   advanceReceived: number = 0,
-  advancePercentage: number = 50
+  scheduleOrPct: PaymentScheduleSplit | number = DEFAULT_PAYMENT_SCHEDULE
 ): PaymentMilestones {
   const total = Math.max(0, Number(grandTotal) || 0);
   const paid = Math.max(0, Number(advanceReceived) || 0);
 
-  const pct = advancePercentage > 0 && advancePercentage < 100 ? advancePercentage : 50;
-  const plannedStage1 = Math.round((total * pct) / 100);
-  const plannedStage3 = Math.round(total * 0.25);
-  const plannedStage2 = Math.max(0, total - plannedStage1 - plannedStage3);
+  const schedule: PaymentScheduleSplit = typeof scheduleOrPct === 'number'
+    ? (scheduleOrPct > 0 && scheduleOrPct < 100
+        ? {
+            mode: 'custom',
+            advancePct: scheduleOrPct,
+            afterEventPct: Math.max(0, 75 - scheduleOrPct),
+            beforeDeliveryPct: Math.min(25, 100 - scheduleOrPct),
+          }
+        : DEFAULT_PAYMENT_SCHEDULE)
+    : normalizePaymentSchedule({ paymentSchedule: scheduleOrPct });
 
-  if (paid === 0) {
-    return {
-      stage1Amount: plannedStage1,
-      stage2Amount: plannedStage2,
-      stage3Amount: plannedStage3,
-      grandTotal: total,
-      advancePaid: 0,
-      balancePayable: total,
-    };
+  const { advancePct: p1, afterEventPct: p2, beforeDeliveryPct: p3 } = schedule;
+
+  // Allocate exact integer rupee amounts to non-zero stages so planned totals sum strictly to `total`
+  let plannedStage1 = p1 > 0 ? Math.round((total * p1) / 100) : 0;
+  let plannedStage2 = 0;
+  let plannedStage3 = 0;
+
+  if (p3 === 0 && p2 > 0) {
+    plannedStage2 = Math.max(0, total - plannedStage1);
+  } else if (p2 === 0 && p3 > 0) {
+    plannedStage3 = Math.max(0, total - plannedStage1);
+  } else if (p2 === 0 && p3 === 0) {
+    plannedStage1 = total;
+  } else {
+    plannedStage3 = Math.round((total * p3) / 100);
+    plannedStage2 = Math.max(0, total - plannedStage1 - plannedStage3);
   }
 
-  if (paid <= plannedStage1) {
+  let stage1Amount = plannedStage1;
+  let stage2Amount = plannedStage2;
+  let stage3Amount = plannedStage3;
+
+  if (paid > 0 && paid <= plannedStage1) {
     const unpaidAdvance = plannedStage1 - paid;
-    const stage1Amount = paid;
-    const stage2Amount = plannedStage2 + unpaidAdvance;
-    const stage3Amount = plannedStage3;
-
-    return {
-      stage1Amount,
-      stage2Amount,
-      stage3Amount,
-      grandTotal: total,
-      advancePaid: paid,
-      balancePayable: Math.max(0, total - paid),
-    };
+    stage1Amount = paid;
+    if (p2 > 0) {
+      stage2Amount = plannedStage2 + unpaidAdvance;
+      stage3Amount = plannedStage3;
+    } else if (p3 > 0) {
+      stage2Amount = 0;
+      stage3Amount = plannedStage3 + unpaidAdvance;
+    } else {
+      stage2Amount = Math.max(0, total - paid);
+      stage3Amount = 0;
+    }
+  } else if (paid > plannedStage1) {
+    stage1Amount = paid;
+    const remaining = Math.max(0, total - paid);
+    const excess = paid - plannedStage1;
+    if (p3 === 0) {
+      stage2Amount = remaining;
+      stage3Amount = 0;
+    } else if (p2 === 0) {
+      stage2Amount = 0;
+      stage3Amount = remaining;
+    } else {
+      stage2Amount = Math.max(0, plannedStage2 - excess);
+      stage3Amount = Math.max(0, remaining - stage2Amount);
+    }
   }
-
-  // If paid > plannedStage1
-  const excess = paid - plannedStage1;
-  const stage1Amount = paid;
-  const stage2Amount = Math.max(0, plannedStage2 - excess);
-  const stage3Amount = Math.max(0, total - stage1Amount - stage2Amount);
 
   return {
     stage1Amount,
     stage2Amount,
     stage3Amount,
+    stage1Pct: p1,
+    stage2Pct: p2,
+    stage3Pct: p3,
+    plannedStage1Amount: plannedStage1,
+    plannedStage2Amount: plannedStage2,
+    plannedStage3Amount: plannedStage3,
     grandTotal: total,
     advancePaid: paid,
     balancePayable: Math.max(0, total - paid),
@@ -1144,6 +1287,7 @@ export function mergeVariationIntoQuotation(
   const mergedPayment = {
     ...(q.payment || {}),
     ...(v.payment || {}),
+    paymentSchedule: v.payment?.paymentSchedule ?? (q.variations && q.variations.length > 1 ? undefined : q.payment?.paymentSchedule),
     grandTotal: vGrandTotal,
     advanceReceived: effectiveAdvance,
     balancePayable: balance,
