@@ -32,7 +32,7 @@ export function handleConditionalGet(
   const swr = options?.staleWhileRevalidate ?? 60;
   const cacheControl = maxAge > 0
     ? `public, max-age=${maxAge}, stale-while-revalidate=${swr}`
-    : 'no-cache, must-revalidate';
+    : 'private, no-cache, must-revalidate';
 
   const baseHeaders: Record<string, string> = {
     'ETag': etag,

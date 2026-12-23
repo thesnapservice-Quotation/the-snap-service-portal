@@ -116,7 +116,7 @@ export async function apiFetchPublicQuotation(date: string, quotationNumber: str
   return null;
 }
 
-export async function apiSaveQuotation(quotation: Quotation): Promise<Quotation> {
+export async function apiSaveQuotationWithStatus(quotation: Quotation): Promise<{ quotation: Quotation; synced: boolean }> {
   try {
     const res = await clientFetchWithTimeout('/api/quotations', {
       method: 'POST',
@@ -130,13 +130,18 @@ export async function apiSaveQuotation(quotation: Quotation): Promise<Quotation>
       quotationsCacheMap.clear();
       const data = await res.json();
       if (data && data.quotation) {
-        return data.quotation as Quotation;
+        return { quotation: data.quotation as Quotation, synced: true };
       }
     }
   } catch (e) {
     console.error('API Save Quotation Error:', e);
   }
-  return quotation;
+  return { quotation, synced: false };
+}
+
+export async function apiSaveQuotation(quotation: Quotation): Promise<Quotation> {
+  const res = await apiSaveQuotationWithStatus(quotation);
+  return res.quotation;
 }
 
 export async function apiDeleteQuotation(id: string): Promise<boolean> {
@@ -333,9 +338,10 @@ export async function apiFetchTasks(workspaceId?: string): Promise<TaskItem[] | 
   const cacheKey = workspaceId || '__all__';
   const entry = tasksCacheMap.get(cacheKey);
   try {
+    const timestamp = Date.now();
     const url = workspaceId
-      ? `/api/tasks?workspaceId=${encodeURIComponent(workspaceId)}`
-      : `/api/tasks`;
+      ? `/api/tasks?workspaceId=${encodeURIComponent(workspaceId)}&_t=${timestamp}`
+      : `/api/tasks?_t=${timestamp}`;
 
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
@@ -416,9 +422,10 @@ export async function apiFetchExpenses(workspaceId?: string): Promise<StudioExpe
   const cacheKey = workspaceId || '__all__';
   const entry = expensesCacheMap.get(cacheKey);
   try {
+    const timestamp = Date.now();
     const url = workspaceId
-      ? `/api/expenses?workspaceId=${encodeURIComponent(workspaceId)}`
-      : `/api/expenses`;
+      ? `/api/expenses?workspaceId=${encodeURIComponent(workspaceId)}&_t=${timestamp}`
+      : `/api/expenses?_t=${timestamp}`;
 
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
@@ -471,6 +478,12 @@ export async function apiSaveExpense(expense: StudioExpense): Promise<StudioExpe
     console.error('API Save Expense Error:', e);
   }
   return expense;
+}
+
+export function clearApiClientCaches(): void {
+  quotationsCacheMap.clear();
+  tasksCacheMap.clear();
+  expensesCacheMap.clear();
 }
 
 export async function apiDeleteExpense(id: string, workspaceId?: string): Promise<boolean> {

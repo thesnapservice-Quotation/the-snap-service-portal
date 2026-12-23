@@ -5,7 +5,7 @@ import { useRouter } from 'next/navigation';
 import { UserAccount, UserRole } from '@/lib/types';
 import { storage } from '@/lib/storage';
 import { hashPassword, verifyPassword, generateSecureId } from '@/lib/crypto';
-import { apiFetchUsers, apiSaveUserWithStatus, apiDeleteUser } from '@/lib/api-client';
+import { apiFetchUsers, apiSaveUserWithStatus, apiDeleteUser, clearApiClientCaches } from '@/lib/api-client';
 
 export function useAuth() {
   const router = useRouter();
@@ -170,6 +170,7 @@ export function useAuth() {
     };
 
     storage.setCurrentUser(userWithWs);
+    clearApiClientCaches();
     setCurrentUser(userWithWs);
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new Event('snap_user_switched'));
@@ -495,6 +496,7 @@ export function useAuth() {
     };
 
     storage.setCurrentUser(switchedSession);
+    clearApiClientCaches();
     setCurrentUser(switchedSession);
 
     if (typeof window !== 'undefined') {
@@ -514,6 +516,7 @@ export function useAuth() {
       const cleanAdmin = { ...adminUser };
       delete cleanAdmin.originalAdminId;
       storage.setCurrentUser(cleanAdmin);
+      clearApiClientCaches();
       setCurrentUser(cleanAdmin);
 
       if (typeof window !== 'undefined') {
@@ -527,6 +530,7 @@ export function useAuth() {
 
   const logout = () => {
     storage.setCurrentUser(null);
+    clearApiClientCaches();
     setCurrentUser(null);
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new Event('snap_user_switched'));

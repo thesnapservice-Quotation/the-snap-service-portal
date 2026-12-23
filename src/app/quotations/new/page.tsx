@@ -34,14 +34,16 @@ function NewQuotationContent() {
   const searchParams = useSearchParams();
   const editId = (params?.id as string) || searchParams.get('id');
 
-  const { saveQuotation, deleteQuotation, duplicateQuotation } = useQuotations();
+  const { saveQuotationWithStatus, deleteQuotation, duplicateQuotation } = useQuotations();
   const { settings } = useSettings();
   const { services } = useServices();
   const { currentUser } = useAuth();
 
   const [activeTab, setActiveTab] = useState<'editor' | 'preview'>('editor');
   const [saveSuccessMsg, setSaveSuccessMsg] = useState('');
+  const [saveWarningMsg, setSaveWarningMsg] = useState('');
   const [isSaving, setIsSaving] = useState(false);
+  const [hasSavedToCloud, setHasSavedToCloud] = useState(false);
 
   // Initial quotation state
   const [quotation, setQuotation] = useState<Quotation>(() => {
@@ -212,22 +214,23 @@ function NewQuotationContent() {
       });
     }
 
+    const isUnsavedDraft = !editId && !hasSavedToCloud;
     const toSave: Quotation = {
       ...quotation,
       events: servicesWithCosts,
       variations: finalVariations,
       hasVariations: (finalVariations && finalVariations.length > 1) || false,
       selectedVariationId: activeVarId,
-      workspaceId: quotation.workspaceId || activeWs,
-      userId: activeUserId,
-      createdByUserId: quotation.createdByUserId || activeUserId,
+      workspaceId: isUnsavedDraft ? activeWs : (quotation.workspaceId || activeWs),
+      userId: isUnsavedDraft ? activeUserId : (quotation.userId || activeUserId),
+      createdByUserId: isUnsavedDraft ? activeUserId : (quotation.createdByUserId || activeUserId),
       updatedByUserId: activeUserId,
       status: finalStatus,
       publicLinkDate: quotation.publicLinkDate || (quotation.client?.quotationDate ? quotation.client.quotationDate.split('T')[0] : getTodayDateString()),
       updatedAt: new Date().toISOString(),
     };
 
-    const saved = await saveQuotation(toSave);
+    const { quotation: saved, synced } = await saveQuotationWithStatus(toSave);
     setQuotation(saved);
 
     // Update browser URL silently so that page refresh (F5 / Cmd+R) loads this saved quotation instead of generating a new one
@@ -235,11 +238,19 @@ function NewQuotationContent() {
       window.history.replaceState(null, '', `/quotations/new?id=${saved.id}`);
     }
 
-    setSaveSuccessMsg(`Quotation saved as ${finalStatus.toUpperCase().replace('_', ' ')}!`);
-    setTimeout(() => {
+    if (synced) {
+      setHasSavedToCloud(true);
+      setSaveWarningMsg('');
+      setSaveSuccessMsg(`Quotation saved as ${finalStatus.toUpperCase().replace('_', ' ')}!`);
+      setTimeout(() => {
+        setSaveSuccessMsg('');
+        setIsSaving(false);
+      }, 2500);
+    } else {
       setSaveSuccessMsg('');
+      setSaveWarningMsg('Saved locally on this device only — cloud database sync failed. Please check your connection and click Save again so it shows on mobile & other devices.');
       setIsSaving(false);
-    }, 2500);
+    }
   };
 
   const handleDuplicate = async () => {
@@ -298,6 +309,12 @@ function NewQuotationContent() {
           </button>
         </div>
       </div>
+
+      {saveWarningMsg && (
+        <div className="no-print p-3 rounded-lg bg-amber-50 border border-amber-300 text-amber-900 text-xs font-semibold flex items-center justify-between gap-2">
+          <span>⚠️ {saveWarningMsg}</span>
+        </div>
+      )}
 
       {saveSuccessMsg && (
         <div className="no-print p-3 rounded-lg bg-emerald-50 border border-emerald-300 text-emerald-800 text-xs font-semibold flex items-center justify-between">

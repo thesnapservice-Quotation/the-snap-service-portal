@@ -44,8 +44,7 @@ export const storage = {
       return parsed
         .filter((q: Quotation) => {
           const idMatch = q.id && deletedIds.has(q.id.toLowerCase());
-          const numMatch = q.quotationNumber && deletedIds.has(q.quotationNumber.toLowerCase());
-          return !idMatch && !numMatch;
+          return !idMatch;
         });
     } catch (e) {
       console.error('Error reading quotations from localStorage', e);
@@ -59,8 +58,7 @@ export const storage = {
       const deletedIds = storage.getDeletedIds();
       const cleanList = (quotations || []).filter((q) => {
         const idMatch = q.id && deletedIds.has(q.id.toLowerCase());
-        const numMatch = q.quotationNumber && deletedIds.has(q.quotationNumber.toLowerCase());
-        return !idMatch && !numMatch;
+        return !idMatch;
       });
       localStorage.setItem(STORAGE_KEYS.QUOTATIONS, JSON.stringify(cleanList));
     } catch (e) {
@@ -83,8 +81,7 @@ export const storage = {
 
       const cleanWsQuotes = (workspaceQuotations || []).filter((q) => {
         const idMatch = q.id && deletedIds.has(q.id.toLowerCase());
-        const numMatch = q.quotationNumber && deletedIds.has(q.quotationNumber.toLowerCase());
-        return !idMatch && !numMatch;
+        return !idMatch;
       });
 
       localStorage.setItem(STORAGE_KEYS.QUOTATIONS, JSON.stringify([...cleanWsQuotes, ...otherWorkspaceQuotes]));
@@ -105,12 +102,11 @@ export const storage = {
     }
   },
 
-  addDeletedId: (id: string, quotationNumber?: string): void => {
+  addDeletedId: (id: string): void => {
     if (typeof window === 'undefined' || !id) return;
     try {
       const set = storage.getDeletedIds();
       set.add(id.trim().toLowerCase());
-      if (quotationNumber) set.add(quotationNumber.trim().toLowerCase());
       localStorage.setItem(STORAGE_KEYS.DELETED_IDS, JSON.stringify(Array.from(set)));
     } catch {}
   },
@@ -141,7 +137,6 @@ export const storage = {
     if (typeof window === 'undefined' || !quotation) return quotation;
     try {
       if (quotation.id) storage.removeDeletedId(quotation.id);
-      if (quotation.quotationNumber) storage.removeDeletedId(quotation.quotationNumber);
 
       const all = storage.getQuotations();
       const idx = all.findIndex((q) => q.id === quotation.id);
@@ -172,15 +167,12 @@ export const storage = {
     try {
       const all = storage.getQuotations();
       const target = all.find(
-        (q) => (q.id && q.id.toLowerCase() === cleanKey) || (q.quotationNumber && q.quotationNumber.toLowerCase() === cleanKey)
+        (q) => q.id && q.id.toLowerCase() === cleanKey
       );
       const filtered = all.filter(
-        (q) =>
-          q.id.toLowerCase() !== cleanKey &&
-          (!q.quotationNumber || q.quotationNumber.toLowerCase() !== cleanKey)
+        (q) => !q.id || q.id.toLowerCase() !== cleanKey
       );
-      storage.addDeletedId(cleanKey, target?.quotationNumber);
-      if (target?.id) storage.addDeletedId(target.id);
+      storage.addDeletedId(target?.id || cleanKey);
       localStorage.setItem(STORAGE_KEYS.QUOTATIONS, JSON.stringify(filtered));
     } catch (e) {
       console.error('Error deleting quotation from localStorage', e);

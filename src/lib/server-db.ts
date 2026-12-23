@@ -693,13 +693,14 @@ export async function deleteQuotationFromDb(id: string): Promise<boolean> {
     }
   }
 
-  // 2. Delete from Supabase via SDK
+  // 2. Delete from Supabase via SDK (match strictly by unique ID when a quote ID is passed so shared quotation numbers across workspaces are never collided)
+  const isUniqueQuoteId = cleanKey.startsWith('quote-');
   let deleteSucceeded = false;
   try {
-    const { error } = await supabase
-      .from('quotations')
-      .delete()
-      .or(`id.eq.${id},id.ilike.${id},quotation_number.eq.${id},quotation_number.ilike.${id}`);
+    const query = supabase.from('quotations').delete();
+    const { error } = isUniqueQuoteId
+      ? await query.eq('id', id)
+      : await query.or(`id.eq.${id},id.ilike.${id},quotation_number.eq.${id},quotation_number.ilike.${id}`);
     if (!error) deleteSucceeded = true;
   } catch (e) {
     console.error('Supabase SDK delete error:', e);
@@ -708,8 +709,11 @@ export async function deleteQuotationFromDb(id: string): Promise<boolean> {
   // 3. Fallback: Delete from Supabase REST API
   if (!deleteSucceeded && SUPABASE_URL && SUPABASE_KEY) {
     try {
+      const filterParam = isUniqueQuoteId
+        ? `id=eq.${encodeURIComponent(id)}`
+        : `or=(id.eq.${encodeURIComponent(id)},quotation_number.ilike.${encodeURIComponent(id)})`;
       const delRes = await fetchWithTimeout(
-        `${SUPABASE_URL}/rest/v1/quotations?or=(id.eq.${encodeURIComponent(id)},quotation_number.ilike.${encodeURIComponent(id)})`,
+        `${SUPABASE_URL}/rest/v1/quotations?${filterParam}`,
         {
           method: 'DELETE',
           headers: {

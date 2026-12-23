@@ -4,7 +4,7 @@ import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { Quotation, QuotationStatus } from '@/lib/types';
 import { storage } from '@/lib/storage';
 import { generateSecureId } from '@/lib/crypto';
-import { apiFetchQuotations, apiSaveQuotation, apiDeleteQuotation } from '@/lib/api-client';
+import { apiFetchQuotations, apiSaveQuotationWithStatus, apiDeleteQuotation, clearApiClientCaches } from '@/lib/api-client';
 import { syncQuotationToGoogleDrive } from '@/lib/google-drive-sync';
 import { uploadQuotationDirectToDrive } from '@/lib/google-drive-oauth';
 import { sortQuotationsByNumber, isQuotationExpired } from '@/lib/utils';
@@ -69,12 +69,11 @@ export function useQuotations() {
       const deletedIds = storage.getDeletedIds();
 
       if (Array.isArray(dbQuotations)) {
-        // Filter out any permanently deleted items from DB results
+        // Filter out any permanently deleted items by unique ID (not shared quotationNumber across workspaces)
         const validDbQuotations = dbQuotations.filter((q) => {
           const idMatch = q.id && deletedIds.has(q.id.toLowerCase());
-          const numMatch = q.quotationNumber && deletedIds.has(q.quotationNumber.toLowerCase());
           const wsMatch = matchesWorkspace(q, targetWs);
-          return !idMatch && !numMatch && wsMatch;
+          return !idMatch && wsMatch;
         });
 
         // Process expired unconfirmed quotations
@@ -152,6 +151,7 @@ export function useQuotations() {
     };
 
     const handleUserSwitch = () => {
+      clearApiClientCaches();
       const user = storage.getCurrentUser();
       if (!user || !user.id) {
         setAllQuotations([]);
@@ -170,11 +170,18 @@ export function useQuotations() {
       }
     }, 30000);
 
+    const handleVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        handleUpdate();
+      }
+    };
+
     if (typeof window !== 'undefined') {
       window.addEventListener('storage', handleUpdate);
       window.addEventListener('snap_quotation_updated', handleUpdate);
       window.addEventListener('snap_user_switched', handleUserSwitch);
       window.addEventListener('focus', handleUpdate);
+      document.addEventListener('visibilitychange', handleVisibilityChange);
     }
 
     return () => {
@@ -184,11 +191,12 @@ export function useQuotations() {
         window.removeEventListener('snap_quotation_updated', handleUpdate);
         window.removeEventListener('snap_user_switched', handleUserSwitch);
         window.removeEventListener('focus', handleUpdate);
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
       }
     };
   }, [refreshQuotations]);
 
-  const saveQuotation = async (quotation: Quotation): Promise<Quotation> => {
+  const saveQuotationWithStatus = async (quotation: Quotation): Promise<{ quotation: Quotation; synced: boolean }> => {
     isSavingRef.current = true;
     try {
       const user = storage.getCurrentUser();
@@ -196,7 +204,7 @@ export function useQuotations() {
         ? 'ws_user-super-admin'
         : (user?.workspaceId || `ws_${user?.id || 'user-super-admin'}`);
       const authorId = user?.id || quotation.userId || 'user-super-admin';
-      
+
       // Explicitly preserve submitted status without overriding to confirmed
       const finalStatus = quotation.status || 'sent';
 
@@ -225,7 +233,7 @@ export function useQuotations() {
       storage.saveQuotationLocally(quotationWithWs);
 
       // 2. Persist directly to Central Production Database
-      const savedFromDb = await apiSaveQuotation(quotationWithWs);
+      const { quotation: savedFromDb, synced } = await apiSaveQuotationWithStatus(quotationWithWs);
 
       // 3. Update local state with DB verified payload
       setAllQuotations((prev) => {
@@ -249,12 +257,17 @@ export function useQuotations() {
       }
       uploadQuotationDirectToDrive(savedFromDb).catch(() => {});
 
-      return savedFromDb;
+      return { quotation: savedFromDb, synced };
     } finally {
       setTimeout(() => {
         isSavingRef.current = false;
       }, 800);
     }
+  };
+
+  const saveQuotation = async (quotation: Quotation): Promise<Quotation> => {
+    const res = await saveQuotationWithStatus(quotation);
+    return res.quotation;
   };
 
   const moveToTrash = async (id: string, reason?: string): Promise<Quotation | null> => {
@@ -312,25 +325,18 @@ export function useQuotations() {
     const targetId = target?.id || id;
     const targetNum = target?.quotationNumber;
 
-    // 1. Immediately delete from local storage and update React state
+    // 1. Immediately delete from local storage and update React state (by unique id only)
     storage.deleteQuotation(targetId);
-    if (targetNum) storage.deleteQuotation(targetNum);
 
     setAllQuotations((prev) =>
       prev.filter(
-        (q) =>
-          q.id !== targetId &&
-          q.id !== id &&
-          (!targetNum || q.quotationNumber !== targetNum)
+        (q) => q.id !== targetId && q.id !== id
       )
     );
 
-    // 2. Delete from Central Production Database / Supabase
+    // 2. Delete from Central Production Database / Supabase strictly by unique ID
     try {
       await apiDeleteQuotation(targetId);
-      if (targetNum && targetNum !== targetId) {
-        await apiDeleteQuotation(targetNum);
-      }
     } catch {}
 
     if (typeof window !== 'undefined') {
@@ -411,6 +417,7 @@ export function useQuotations() {
     loading,
     refreshQuotations,
     saveQuotation,
+    saveQuotationWithStatus,
     deleteQuotation,
     moveToTrash,
     restoreFromTrash,
