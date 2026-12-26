@@ -229,6 +229,7 @@ export default function ExpensesPage() {
 
   const totalEventProfit = summary.totalRealizedProfit;
   const projectedTotalProfit = summary.projectedTotalProfit;
+  const totalStudioExpenses = summary.totalRecordedOutflows;
   const totalOperatingExpenses = summary.operatingExpensesTotal;
   const totalTeamAdvances = summary.teamAdvancesTotal;
   const studioRemainingBalance = summary.studioRemainingBalance;
@@ -507,10 +508,10 @@ export default function ExpensesPage() {
           </div>
         </div>
 
-        {/* 2. Studio Operating Expenses (Excludes team_advance already inside Event Costs) */}
+        {/* 2. Total Studio Expenses (Includes Operating + Team Advances so every ledger entry deducts) */}
         <div className="bg-white p-4 rounded-2xl border-2 border-rose-200 shadow-xs space-y-2">
           <div className="flex items-center justify-between">
-            <span className="text-[11px] font-bold text-rose-800 uppercase tracking-wider">Studio Operating Expenses</span>
+            <span className="text-[11px] font-bold text-rose-800 uppercase tracking-wider">Total Studio Expenses</span>
             <div className="w-7 h-7 rounded-lg bg-rose-50 text-rose-600 flex items-center justify-center">
               <ArrowUpRight className="w-4 h-4" />
             </div>
@@ -519,14 +520,14 @@ export default function ExpensesPage() {
             <div className="h-7 w-24 bg-rose-100/70 rounded-lg animate-pulse my-1" />
           ) : (
             <div className="font-serif font-extrabold text-xl sm:text-2xl text-rose-600">
-              {formatCurrency(totalOperatingExpenses)}
+              {formatCurrency(totalStudioExpenses)}
             </div>
           )}
-          <div className="flex items-center justify-between text-[10px] text-slate-500 gap-1">
-            <span>{isSyncing ? 'Checking...' : `${summary.operatingExpenses.length} operating items`}</span>
-            {!isSyncing && totalTeamAdvances > 0 && (
-              <span className="font-semibold text-rose-700" title="Operating + Team Advances combined cash outflows">
-                All Outflows: {formatCurrency(summary.totalRecordedOutflows)}
+          <div className="flex items-center justify-between text-[10px] text-slate-500 gap-1 flex-wrap">
+            <span>{isSyncing ? 'Checking...' : `${dateScopedExpenses.length} entries`}</span>
+            {!isSyncing && (
+              <span className="text-[10px] text-slate-500">
+                Op: {formatCurrency(totalOperatingExpenses)} + Adv: {formatCurrency(totalTeamAdvances)}
               </span>
             )}
           </div>
@@ -554,7 +555,7 @@ export default function ExpensesPage() {
             </div>
           )}
           <div className="flex items-center justify-between text-[10px] text-teal-200 relative z-10">
-            <span>Event Profit − Operating Exp.</span>
+            <span>Event Profit − Studio Expenses</span>
             <span className="text-[#D4AF37] font-semibold" title="Projected balance upon full client payment">
               Proj. Balance: {isSyncing ? '...' : formatCurrency(projectedRemainingBalance)}
             </span>
@@ -577,7 +578,7 @@ export default function ExpensesPage() {
             </div>
           )}
           <span className="text-[10px] text-amber-700 block">
-            {isSyncing ? 'Checking...' : `${summary.teamAdvances.length} crew payouts (covered in event costs)`}
+            {isSyncing ? 'Checking...' : `${summary.teamAdvances.length} payouts • Included in Studio Expenses`}
           </span>
         </div>
       </div>

@@ -90,30 +90,48 @@ export async function apiFetchQuotationById(id: string): Promise<Quotation | nul
   return null;
 }
 
-export async function apiFetchPublicQuotation(date: string, quotationNumber: string, pin: string): Promise<Quotation | null> {
-  if (!date || !quotationNumber || !pin) return null;
-  try {
-    const timestamp = Date.now();
-    const url = `/api/portal/resolve?date=${encodeURIComponent(date)}&quotationNumber=${encodeURIComponent(quotationNumber)}&pin=${encodeURIComponent(pin)}&_t=${timestamp}`;
-    const res = await fetch(url, {
-      cache: 'no-store',
-      headers: {
-        'Content-Type': 'application/json',
-        'Cache-Control': 'no-cache',
-        'Pragma': 'no-cache',
-      },
-    });
-    if (res.ok) {
-      quotationsCacheMap.clear();
-      const data = await res.json();
-      if (data && data.quotation) {
-        return data.quotation;
+export async function apiFetchPublicQuotationWithStatus(
+  date: string,
+  quotationNumber: string,
+  pin: string
+): Promise<{ quotation: Quotation | null; dbOffline: boolean }> {
+  if (!date || !quotationNumber || !pin) return { quotation: null, dbOffline: false };
+  const timestamp = Date.now();
+  const url = `/api/portal/resolve?date=${encodeURIComponent(date)}&quotationNumber=${encodeURIComponent(quotationNumber)}&pin=${encodeURIComponent(pin)}&_t=${timestamp}`;
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await clientFetchWithTimeout(url, {
+        cache: 'no-store',
+        headers: {
+          'Content-Type': 'application/json',
+          'Cache-Control': 'no-cache',
+          'Pragma': 'no-cache',
+        },
+      });
+      if (res.ok) {
+        quotationsCacheMap.clear();
+        const data = await res.json();
+        return { quotation: (data && data.quotation) ? (data.quotation as Quotation) : null, dbOffline: false };
       }
+      if (res.status === 404 || res.status === 400) {
+        return { quotation: null, dbOffline: false };
+      }
+      // Transient 500/503 -> retry once
+      if (attempt === 0) continue;
+      return { quotation: null, dbOffline: true };
+    } catch (e) {
+      console.error('API Fetch Public Quotation Error:', e);
+      if (attempt === 0) continue;
+      return { quotation: null, dbOffline: true };
     }
-  } catch (e) {
-    console.error('API Fetch Public Quotation Error:', e);
   }
-  return null;
+  return { quotation: null, dbOffline: true };
+}
+
+export async function apiFetchPublicQuotation(date: string, quotationNumber: string, pin: string): Promise<Quotation | null> {
+  const res = await apiFetchPublicQuotationWithStatus(date, quotationNumber, pin);
+  return res.quotation;
 }
 
 export async function apiSaveQuotationWithStatus(quotation: Quotation): Promise<{ quotation: Quotation; synced: boolean }> {

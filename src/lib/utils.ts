@@ -1534,8 +1534,8 @@ export function computeStudioFinancialSummary(
   );
   const totalRecordedOutflows = operatingExpensesTotal + teamAdvancesTotal;
 
-  const studioRemainingBalance = totalRealizedProfit - operatingExpensesTotal;
-  const projectedRemainingBalance = projectedTotalProfit - operatingExpensesTotal;
+  const studioRemainingBalance = totalRealizedProfit - totalRecordedOutflows;
+  const projectedRemainingBalance = projectedTotalProfit - totalRecordedOutflows;
   const netCashAfterOutflows = totalClientCashReceived - totalRecordedOutflows;
 
   return {

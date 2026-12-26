@@ -16,8 +16,8 @@ export async function GET() {
   if (supabaseUrl && supabaseKey) {
     try {
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 9000);
-      const pingRes = await fetch(`${supabaseUrl}/rest/v1/quotations?select=id`, {
+      const timer = setTimeout(() => controller.abort(), 14000);
+      const pingRes = await fetch(`${supabaseUrl}/rest/v1/quotations?select=id&limit=1`, {
         headers: {
           'apikey': supabaseKey,
           'Authorization': `Bearer ${supabaseKey}`,

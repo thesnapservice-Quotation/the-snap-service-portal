@@ -4,7 +4,7 @@ import React, { useState, useEffect, Suspense } from 'react';
 import { useParams, useSearchParams } from 'next/navigation';
 import { Quotation, AppSettings, PaymentTransaction, QuotationVariation } from '@/lib/types';
 import { storage } from '@/lib/storage';
-import { apiFetchQuotationById, apiFetchPublicQuotation, apiSaveQuotation, apiFetchSettings } from '@/lib/api-client';
+import { apiFetchQuotationById, apiFetchPublicQuotationWithStatus, apiSaveQuotation, apiFetchSettings } from '@/lib/api-client';
 import { formatCurrency, formatWhatsAppPhone, decodeQuotationData, getQuotationSecurityPin, calculatePaymentMilestones, normalizePaymentSchedule, getTodayDateString, isQuotationExpired, mergeVariationIntoQuotation, formatQuotationEventsDateRange } from '@/lib/utils';
 import { generateSecureId } from '@/lib/crypto';
 import { QuotationPreview } from '@/components/quotation/quotation-preview';
@@ -19,25 +19,35 @@ function ClientPortalContent() {
   const rawSlug = params?.slug;
   const slugArray = Array.isArray(rawSlug) ? rawSlug : rawSlug ? [rawSlug] : [];
 
+  const safeDecode = (val: string) => {
+    try {
+      return decodeURIComponent(val);
+    } catch {
+      return val;
+    }
+  };
+
   let urlDate = '';
   let quoteKey = '';
   let expectedPin = '';
 
   if (slugArray.length >= 3) {
-    urlDate = slugArray[0];
-    quoteKey = slugArray[1];
-    expectedPin = slugArray[2];
+    urlDate = safeDecode(slugArray[0]);
+    quoteKey = safeDecode(slugArray[1]);
+    expectedPin = safeDecode(slugArray[2]);
   } else if (slugArray.length === 2) {
-    quoteKey = slugArray[0];
-    expectedPin = slugArray[1];
+    quoteKey = safeDecode(slugArray[0]);
+    expectedPin = safeDecode(slugArray[1]);
   } else if (slugArray.length === 1) {
-    quoteKey = slugArray[0];
+    quoteKey = safeDecode(slugArray[0]);
   }
 
   const [quotation, setQuotation] = useState<Quotation | null>(null);
   const [activeVariationId, setActiveVariationId] = useState<string>('');
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [loading, setLoading] = useState(true);
+  const [dbUnavailable, setDbUnavailable] = useState(false);
+  const [retryCount, setRetryCount] = useState(0);
   const [accessDenied, setAccessDenied] = useState(false);
   const [accepted, setAccepted] = useState(false);
   const [showConfirmModal, setShowConfirmModal] = useState(false);
@@ -65,8 +75,11 @@ function ClientPortalContent() {
 
       // 1. Authoritative 3-parameter exact lookup
       let q: Quotation | null = null;
+      let serverOffline = false;
       if (urlDate && quoteKey && expectedPin) {
-        q = await apiFetchPublicQuotation(urlDate, quoteKey, expectedPin);
+        const res = await apiFetchPublicQuotationWithStatus(urlDate, quoteKey, expectedPin);
+        q = res.quotation;
+        serverOffline = res.dbOffline;
       } else if (quoteKey) {
         q = await apiFetchQuotationById(quoteKey);
         if (q && expectedPin) {
@@ -96,6 +109,7 @@ function ClientPortalContent() {
 
       if (isMounted) {
         if (q) {
+          setDbUnavailable(false);
           setQuotation(q);
           if (q.variations && q.variations.length > 0) {
             setActiveVariationId(q.selectedVariationId || q.variations[0].id);
@@ -118,6 +132,7 @@ function ClientPortalContent() {
             setPaymentMethod('cash');
           }
         } else {
+          setDbUnavailable(serverOffline);
           setQuotation(null);
         }
         setLoading(false);
@@ -126,7 +141,7 @@ function ClientPortalContent() {
 
     loadQuotationData();
     return () => { isMounted = false; };
-  }, [urlDate, quoteKey, expectedPin, searchParams]);
+  }, [urlDate, quoteKey, expectedPin, searchParams, retryCount]);
 
   const handleSelectVariation = (v: QuotationVariation) => {
     setActiveVariationId(v.id);
@@ -264,6 +279,30 @@ function ClientPortalContent() {
             The security PIN in this link is invalid or does not match this quotation.
             Please use the exact link sent to you by The Snap Service.
           </p>
+        </div>
+      </div>
+    );
+  }
+
+  if (dbUnavailable) {
+    return (
+      <div className="min-h-screen bg-[#FAF9F6] flex flex-col items-center justify-center p-4 font-sans text-slate-800">
+        <div className="bg-white p-8 rounded-3xl border-2 border-[#D4AF37]/40 text-center max-w-md shadow-xl space-y-4">
+          <h2 className="font-serif font-bold text-xl text-[#0D4F4F]">Connecting to Studio Server...</h2>
+          <p className="text-xs text-slate-500">
+            The quotation database is momentarily busy. Please tap Retry to load your quotation.
+          </p>
+          <button
+            type="button"
+            onClick={() => {
+              setLoading(true);
+              setDbUnavailable(false);
+              setRetryCount((c) => c + 1);
+            }}
+            className="px-5 py-2.5 rounded-xl bg-[#0D4F4F] text-[#D4AF37] font-bold text-xs shadow-md hover:brightness-110 transition-all cursor-pointer"
+          >
+            Retry Loading Quotation
+          </button>
         </div>
       </div>
     );

@@ -49,7 +49,7 @@ export const SUPABASE_KEY = (
   ? rawKey
   : DEFAULT_SUPABASE_KEY;
 
-const SUPABASE_FETCH_TIMEOUT_MS = 10000;
+const SUPABASE_FETCH_TIMEOUT_MS = 15000;
 
 const fetchWithTimeout: typeof fetch = async (input, init) => {
   const controller = new AbortController();

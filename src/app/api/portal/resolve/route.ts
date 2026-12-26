@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { getPublicQuotationFromDb } from '@/lib/server-db';
+import { getPublicQuotationFromDb, DatabaseUnavailableError } from '@/lib/server-db';
 
 export const dynamic = 'force-dynamic';
 export const revalidate = 0;
@@ -35,9 +35,10 @@ export async function GET(request: Request) {
 
     return NextResponse.json({ success: true, quotation }, { headers: NO_CACHE_HEADERS });
   } catch (err: any) {
+    const isOffline = err instanceof DatabaseUnavailableError;
     return NextResponse.json(
-      { error: 'Lookup failed', message: err.message },
-      { status: 500, headers: NO_CACHE_HEADERS }
+      { error: 'Lookup failed', message: err.message, dbOffline: isOffline },
+      { status: isOffline ? 503 : 500, headers: NO_CACHE_HEADERS }
     );
   }
 }

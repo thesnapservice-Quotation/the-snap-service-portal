@@ -29,7 +29,7 @@ export class DatabaseUnavailableError extends Error {
 async function fetchWithTimeout(
   url: string,
   options: RequestInit = {},
-  timeoutMs = 9000
+  timeoutMs = 14000
 ): Promise<Response> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -296,11 +296,12 @@ export async function getQuotationsFromDb(workspaceId?: string): Promise<Quotati
     let fetchedList: Quotation[] | null = null;
     let dbReachable = false;
 
-    // 1. Query Supabase via official client
+    // 1. Query Supabase via official client (exclude sys_* records such as 2.5MB sys_client_reviews)
     try {
       const { data, error } = await supabase
         .from('quotations')
         .select('*')
+        .not('id', 'like', 'sys%')
         .order('updated_at', { ascending: false });
 
       if (!error && Array.isArray(data)) {
@@ -311,10 +312,10 @@ export async function getQuotationsFromDb(workspaceId?: string): Promise<Quotati
       console.error('Supabase SDK fetch error:', e);
     }
 
-    // 2. Query Supabase REST API fallback
+    // 2. Query Supabase REST API fallback (exclude sys_* records)
     if (!dbReachable && SUPABASE_URL && SUPABASE_KEY) {
       try {
-        const endpoint = `${SUPABASE_URL}/rest/v1/quotations?select=*&order=updated_at.desc`;
+        const endpoint = `${SUPABASE_URL}/rest/v1/quotations?id=not.like.sys*&select=*&order=updated_at.desc`;
         const res = await fetchWithTimeout(endpoint, {
           headers: {
             'apikey': SUPABASE_KEY,
@@ -425,11 +426,8 @@ export async function getQuotationFromDb(idOrNumber: string): Promise<Quotation 
 
 /**
  * Authoritative Public Portal Quotation Lookup
- * Strictly validates ALL THREE URL components:
- * 1. publicLinkDate: URL date must match the quotation's permanent immutable publicLinkDate
- * 2. quotationNumber: URL quotation number must match exact quotationNumber
- * 3. securityPin: URL token must match stored securityPin
- * If ANY of the three does NOT match -> returns null (404 Not Found).
+ * Uses a fast targeted query by quotation_number / id (never fetching 2.5MB+ system rows)
+ * and validates date, quotationNumber, and 6-digit securityPin.
  */
 export async function getPublicQuotationFromDb(
   urlDate: string,
@@ -441,34 +439,88 @@ export async function getPublicQuotationFromDb(
   const cleanPin = uniquePin.trim();
   const cleanDate = urlDate.trim();
 
-  // Fetch all candidate quotations from database
-  const all = await getQuotationsFromDb();
+  const matchCandidate = (candidates: Quotation[]): Quotation | null => {
+    for (const q of candidates) {
+      if (!q || q.status === 'trash' || q.isDeleted) continue;
 
-  for (const q of all) {
-    // If quotation is in Trash / deleted -> strictly NOT accessible by client (Quotation Not Found)
-    if (q.status === 'trash' || q.isDeleted) continue;
+      const candidateNum = (q.quotationNumber || q.id || '').trim().toUpperCase();
+      if (candidateNum !== cleanQNum && q.id?.trim().toUpperCase() !== cleanQNum) continue;
 
-    const candidateNum = (q.quotationNumber || q.id || '').trim().toUpperCase();
-    if (candidateNum !== cleanQNum) continue;
+      const candidatePin = (q.securityPin || '').trim();
+      const fallbackPin = getQuotationSecurityPin(q);
+      if (candidatePin !== cleanPin && fallbackPin !== cleanPin) continue;
 
-    // Validate PIN / Security Token
-    const candidatePin = (q.securityPin || '').trim();
-    const fallbackPin = getQuotationSecurityPin(q);
-    if (candidatePin !== cleanPin && fallbackPin !== cleanPin) continue;
+      const candidateDate = (
+        q.publicLinkDate ||
+        (q.client?.quotationDate ? q.client.quotationDate.split('T')[0] : (q.createdAt ? q.createdAt.split('T')[0] : ''))
+      ).trim();
+      const clientQuoteDate = q.client?.quotationDate ? q.client.quotationDate.split('T')[0].trim() : '';
+      const createdDate = q.createdAt ? q.createdAt.split('T')[0].trim() : '';
 
-    // Validate EXACT immutable publicLinkDate (NO alternative date fallbacks)
-    const candidateDate = (
-      q.publicLinkDate ||
-      (q.client?.quotationDate ? q.client.quotationDate.split('T')[0] : (q.createdAt ? q.createdAt.split('T')[0] : ''))
-    ).trim();
+      if (cleanDate !== candidateDate && cleanDate !== clientQuoteDate && cleanDate !== createdDate) continue;
 
-    if (cleanDate !== candidateDate) continue;
+      return q;
+    }
+    return null;
+  };
 
-    // Exact 3-way match confirmed!
-    return q;
+  // 0. Check warm in-memory quotations cache first if valid
+  if (quotationsCache && (Date.now() - quotationsCache.timestamp < QUOTATIONS_TTL_MS)) {
+    const cachedMatch = matchCandidate(quotationsCache.data);
+    if (cachedMatch) return cachedMatch;
   }
 
-  return null;
+  let dbReachable = false;
+  let candidates: Quotation[] = [];
+
+  // 1. Targeted direct Supabase SDK query (single quotation_number / id only)
+  try {
+    const { data, error } = await supabase
+      .from('quotations')
+      .select('*')
+      .or(`quotation_number.ilike.${cleanQNum},id.ilike.${cleanQNum}`)
+      .not('id', 'like', 'sys%');
+
+    if (!error && Array.isArray(data)) {
+      dbReachable = true;
+      candidates = data.map(parseSupabaseRow);
+    }
+  } catch (e) {
+    console.error('Public lookup SDK error:', e);
+  }
+
+  // 2. Targeted REST API fallback
+  if (!dbReachable && SUPABASE_URL && SUPABASE_KEY) {
+    try {
+      const endpoint = `${SUPABASE_URL}/rest/v1/quotations?or=(quotation_number.ilike.${encodeURIComponent(cleanQNum)},id.ilike.${encodeURIComponent(cleanQNum)})&id=not.like.sys*&select=*`;
+      const res = await fetchWithTimeout(endpoint, {
+        headers: {
+          'apikey': SUPABASE_KEY,
+          'Authorization': `Bearer ${SUPABASE_KEY}`,
+          'Content-Type': 'application/json',
+        },
+        cache: 'no-store',
+      });
+      if (res.ok) {
+        const rows = await res.json();
+        if (Array.isArray(rows)) {
+          dbReachable = true;
+          candidates = rows.map(parseSupabaseRow);
+        }
+      }
+    } catch (e) {
+      console.error('Public lookup REST error:', e);
+    }
+  }
+
+  if (dbReachable) {
+    const matched = matchCandidate(candidates);
+    if (matched) return matched;
+  }
+
+  // 3. Full quotations fallback (excludes sys_* now) in case quotationNumber changed in JSON vs column
+  const all = await getQuotationsFromDb();
+  return matchCandidate(all);
 }
 
 /**
@@ -481,9 +533,15 @@ export async function saveQuotationToDb(quotation: Quotation): Promise<Quotation
   const wsId = quotation.workspaceId ? getWorkspaceId(quotation.workspaceId) : getWorkspaceId(authorId);
 
   const existingQuotes = await getQuotationsFromDb();
-  const existingRecord = existingQuotes.find(
-    (q) => q.id?.toLowerCase() === quotation.id?.toLowerCase() || (q.quotationNumber && q.quotationNumber.toLowerCase() === quotation.quotationNumber?.toLowerCase())
-  );
+  // Strictly match by unique ID first; only fallback to quotationNumber inside the SAME workspace
+  const existingRecord =
+    existingQuotes.find((q) => q.id?.toLowerCase() === quotation.id?.toLowerCase()) ||
+    existingQuotes.find(
+      (q) =>
+        q.quotationNumber &&
+        q.quotationNumber.toLowerCase() === quotation.quotationNumber?.toLowerCase() &&
+        (q.workspaceId ? getWorkspaceId(q.workspaceId) : getWorkspaceId(q.userId)) === wsId
+    );
 
   // Preserve immutable publicLinkDate on edit; initialize once if new
   let finalPublicLinkDate = existingRecord?.publicLinkDate || quotation.publicLinkDate;
@@ -1676,6 +1734,33 @@ export async function getExpensesFromDb(workspaceId?: string, bypassCache = fals
     }
   } catch (e) {
     console.error('Error fetching expenses from Supabase:', e);
+  }
+
+  // 1b. Direct REST API fallback for primary workspace record
+  if (!dbReachable && SUPABASE_URL && SUPABASE_KEY) {
+    try {
+      const endpoint = `${SUPABASE_URL}/rest/v1/quotations?id=eq.${encodeURIComponent(recordId)}&select=full_data&limit=1`;
+      const res = await fetchWithTimeout(endpoint, {
+        headers: {
+          'apikey': SUPABASE_KEY,
+          'Authorization': `Bearer ${SUPABASE_KEY}`,
+          'Content-Type': 'application/json',
+        },
+        cache: 'no-store',
+      });
+      if (res.ok) {
+        dbReachable = true;
+        const rows = await res.json();
+        const fd = Array.isArray(rows) ? rows[0]?.full_data : null;
+        if (fd && Array.isArray(fd.expenses)) {
+          expensesCacheMap.set(recordId, {
+            data: fd.expenses,
+            timestamp: now,
+          });
+          return fd.expenses;
+        }
+      }
+    } catch {}
   }
 
   // 2. Fallback to main record if workspace specific not found

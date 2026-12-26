@@ -391,12 +391,12 @@ export default function StudioAnalyticsPage() {
           </div>
 
           <div className="bg-white px-3 py-1.5 rounded-xl border border-slate-200 shadow-2xs">
-            <span className="text-[10px] text-slate-400 font-bold block uppercase">Operating Expenses</span>
+            <span className="text-[10px] text-slate-400 font-bold block uppercase">Studio Expenses</span>
             <span className="font-serif font-bold text-rose-600 text-sm block">
-              {formatCurrency(studioSummary.operatingExpensesTotal)}
+              {formatCurrency(studioSummary.totalRecordedOutflows)}
             </span>
             <span className="text-[9px] text-slate-400">
-              +{formatCurrency(aggregateTeamAdvancesFiltered)} Team Adv.
+              Incl. {formatCurrency(aggregateTeamAdvancesFiltered)} Team Adv.
             </span>
           </div>
 
