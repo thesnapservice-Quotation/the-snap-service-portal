@@ -267,7 +267,7 @@ export default function ExpensesPage() {
         outflows += amt;
       }
     });
-    return { inflows, outflows, count: filteredLedgerItems.length };
+    return { inflows, outflows, net: inflows - outflows, count: filteredLedgerItems.length };
   }, [filteredLedgerItems]);
 
   const isTeamPayoutCategory = (cat?: ExpenseCategory) =>
@@ -338,6 +338,28 @@ export default function ExpensesPage() {
 
     return Object.values(map).sort((a, b) => b.totalAllPaid - a.totalAllPaid);
   }, [expenses, users]);
+
+  const selectedPersonStatementItems = useMemo(() => {
+    if (!selectedPersonForDetail) return [];
+    return expenses
+      .filter((e) => {
+        if (!isTeamPayoutCategory(e.category)) {
+          const isRegisteredTeamUser = users.some(
+            (u) => u.role !== 'super_admin' && u.name.trim().toLowerCase() === (e.personName || '').trim().toLowerCase()
+          );
+          if (!isRegisteredTeamUser) return false;
+        }
+        if (selectedPersonForDetail === 'General Team Payout') {
+          return !e.personName || e.personName.toLowerCase() === 'general team payout';
+        }
+        return (e.personName || '').toLowerCase() === selectedPersonForDetail.toLowerCase();
+      })
+      .sort((a, b) => b.date.localeCompare(a.date));
+  }, [expenses, users, selectedPersonForDetail]);
+
+  const selectedPersonStatementTotal = useMemo(() => {
+    return selectedPersonStatementItems.reduce((sum, item) => sum + (Number(item.amount) || 0), 0);
+  }, [selectedPersonStatementItems]);
 
   // Open Modal for New Record
   const handleOpenAddModal = (presetCategory: ExpenseCategory = 'office_rent', presetPersonName: string = '') => {
@@ -878,6 +900,54 @@ export default function ExpensesPage() {
                   );
                 })}
               </tbody>
+              {filteredLedgerItems.length > 0 && (
+                <tfoot>
+                  <tr className="bg-[#FAF9F6] border-t-2 border-[#0D4F4F]/30 font-bold text-xs">
+                    <td className="px-4 py-3.5 text-[#0D4F4F] uppercase tracking-wider">Total</td>
+                    <td className="px-4 py-3.5 text-slate-500 font-semibold">
+                      {filteredTableSummary.count} {filteredTableSummary.count === 1 ? 'entry' : 'entries'}
+                    </td>
+                    <td colSpan={2} className="px-4 py-3.5 text-right">
+                      {activeTab === 'all' ? (
+                        <div className="flex flex-wrap items-center justify-end gap-x-4 gap-y-1 text-[11px] font-semibold">
+                          <span className="text-emerald-700 font-mono">
+                            Inflows: +{formatCurrency(filteredTableSummary.inflows)}
+                          </span>
+                          <span className="text-rose-600 font-mono">
+                            Outflows:{' '}
+                            {filteredTableSummary.outflows > 0
+                              ? `-${formatCurrency(filteredTableSummary.outflows)}`
+                              : formatCurrency(0)}
+                          </span>
+                        </div>
+                      ) : (
+                        <span className="text-[11px] font-semibold text-slate-500 uppercase tracking-wider">
+                          Total Filtered Outflows
+                        </span>
+                      )}
+                    </td>
+                    <td
+                      className={`px-4 py-3.5 text-right font-mono font-extrabold text-sm whitespace-nowrap ${
+                        filteredTableSummary.net > 0
+                          ? 'text-emerald-700'
+                          : filteredTableSummary.net < 0
+                          ? 'text-rose-600'
+                          : 'text-[#0D4F4F]'
+                      }`}
+                    >
+                      {activeTab === 'all' && (
+                        <span className="block text-[10px] font-semibold text-slate-400 uppercase tracking-wider">
+                          Net Balance
+                        </span>
+                      )}
+                      {filteredTableSummary.net > 0
+                        ? `+${formatCurrency(filteredTableSummary.net)}`
+                        : formatCurrency(filteredTableSummary.net)}
+                    </td>
+                    <td className="px-4 py-3.5" />
+                  </tr>
+                </tfoot>
+              )}
             </table>
           </div>
 
@@ -1207,21 +1277,7 @@ export default function ExpensesPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {expenses
-                    .filter((e) => {
-                      if (!isTeamPayoutCategory(e.category)) {
-                        const isRegisteredTeamUser = users.some(
-                          (u) => u.role !== 'super_admin' && u.name.trim().toLowerCase() === (e.personName || '').trim().toLowerCase()
-                        );
-                        if (!isRegisteredTeamUser) return false;
-                      }
-                      if (selectedPersonForDetail === 'General Team Payout') {
-                        return !e.personName || e.personName.toLowerCase() === 'general team payout';
-                      }
-                      return (e.personName || '').toLowerCase() === selectedPersonForDetail.toLowerCase();
-                    })
-                    .sort((a, b) => b.date.localeCompare(a.date))
-                    .map((item) => (
+                  {selectedPersonStatementItems.map((item) => (
                       <tr key={item.id} className="hover:bg-slate-50">
                         <td className="p-2.5 font-medium text-slate-700">{formatDate(item.date)}</td>
                         <td className="p-2.5 whitespace-nowrap">
@@ -1259,6 +1315,21 @@ export default function ExpensesPage() {
                       </tr>
                     ))}
                 </tbody>
+                {selectedPersonStatementItems.length > 0 && (
+                  <tfoot>
+                    <tr className="bg-[#FAF9F6] border-t-2 border-[#0D4F4F]/30 font-bold text-xs">
+                      <td className="px-4 py-3 text-[#0D4F4F] uppercase tracking-wider">Total</td>
+                      <td colSpan={3} className="px-4 py-3 text-slate-500 font-semibold">
+                        {selectedPersonStatementItems.length}{' '}
+                        {selectedPersonStatementItems.length === 1 ? 'entry' : 'entries'}
+                      </td>
+                      <td className="px-4 py-3 text-right font-mono font-extrabold text-sm text-[#0D4F4F] whitespace-nowrap">
+                        {formatCurrency(selectedPersonStatementTotal)}
+                      </td>
+                      <td className="px-4 py-3" />
+                    </tr>
+                  </tfoot>
+                )}
               </table>
             </div>
 
