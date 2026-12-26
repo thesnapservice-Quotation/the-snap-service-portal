@@ -259,10 +259,7 @@ export default function QuotationDetailPage() {
           isOpen={showLedgerModal}
           quotation={quotation}
           onClose={() => setShowLedgerModal(false)}
-          onQuotationUpdate={(updated) => {
-            setQuotation(updated);
-            storage.saveQuotationLocally(updated);
-          }}
+          onQuotationUpdate={(updated) => setQuotation(updated)}
         />
       )}
     </div>

@@ -3,9 +3,10 @@
 import React from 'react';
 import Link from 'next/link';
 import { useQuotations } from '@/hooks/use-quotations';
+import { useServices } from '@/hooks/use-services';
 import { useTasks } from '@/hooks/use-tasks';
 import { useProfitPrivacy } from '@/context/profit-privacy-context';
-import { formatCurrency, formatDate } from '@/lib/utils';
+import { formatCurrency, formatDate, getQuotationCostBreakdown, calculateQuotationNetProfit } from '@/lib/utils';
 import { StatusBadge } from '@/components/quotation/status-badge';
 import { 
   computeTaskStatus, 
@@ -36,6 +37,7 @@ import {
 
 export default function DashboardPage() {
   const { quotations, loading } = useQuotations();
+  const { services } = useServices();
   const { tasks, loading: tasksLoading, toggleTaskComplete } = useTasks();
   const { isProfitUnlocked, openUnlockModal, lockProfit } = useProfitPrivacy();
 
@@ -49,13 +51,11 @@ export default function DashboardPage() {
   const confirmedQuotations = quotations.filter((q) => q.status === 'confirmed' || q.status === 'completed');
   const totalValue = confirmedQuotations.reduce((sum, q) => sum + (q.payment?.grandTotal || 0), 0);
 
-  // Synchronized Total Net Profit (strictly confirmed/completed bookings)
-  const totalNetProfit = confirmedQuotations.reduce((sum, q) => {
-    const cost = q.internalAnalysis?.totalInternalCost ?? q.events.reduce((eSum, evt) => {
-      return eSum + evt.services.reduce((sSum, s) => sSum + (s.quantity || 1) * (s.internalCostPerUnit ?? 5000), 0);
-    }, 0);
-    return sum + (q.payment.grandTotal - cost);
-  }, 0);
+  // Synchronized Total Net Profit (uses shared getQuotationCostBreakdown Single Source of Truth)
+  const totalNetProfit = confirmedQuotations.reduce(
+    (sum, q) => sum + getQuotationCostBreakdown(q, services).netProfit,
+    0
+  );
 
   const overallMargin = totalValue > 0 ? (totalNetProfit / totalValue) * 100 : 0;
 
@@ -447,10 +447,7 @@ export default function DashboardPage() {
               </thead>
               <tbody className="divide-y divide-slate-100 font-sans">
                 {recentQuotations.map((q) => {
-                  const totalCost = q.internalAnalysis?.totalInternalCost ?? q.events.reduce((sum, evt) => {
-                    return sum + evt.services.reduce((sSum, s) => sSum + (s.quantity || 1) * (s.internalCostPerUnit ?? 5000), 0);
-                  }, 0);
-                  const netProfit = q.payment.grandTotal - totalCost;
+                  const netProfit = calculateQuotationNetProfit(q, services);
 
                   return (
                     <tr key={q.id} className="hover:bg-slate-50 transition-colors">

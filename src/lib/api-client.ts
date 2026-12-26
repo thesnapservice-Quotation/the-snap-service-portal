@@ -457,7 +457,7 @@ export async function apiFetchExpenses(workspaceId?: string): Promise<StudioExpe
   return null;
 }
 
-export async function apiSaveExpense(expense: StudioExpense): Promise<StudioExpense> {
+export async function apiSaveExpenseWithStatus(expense: StudioExpense): Promise<{ expense: StudioExpense; synced: boolean }> {
   try {
     const res = await clientFetchWithTimeout('/api/expenses', {
       method: 'POST',
@@ -471,13 +471,19 @@ export async function apiSaveExpense(expense: StudioExpense): Promise<StudioExpe
       expensesCacheMap.clear();
       const data = await res.json();
       if (data && data.expense) {
-        return data.expense;
+        return { expense: data.expense as StudioExpense, synced: true };
       }
+      return { expense, synced: true };
     }
   } catch (e) {
     console.error('API Save Expense Error:', e);
   }
-  return expense;
+  return { expense, synced: false };
+}
+
+export async function apiSaveExpense(expense: StudioExpense): Promise<StudioExpense> {
+  const res = await apiSaveExpenseWithStatus(expense);
+  return res.expense;
 }
 
 export function clearApiClientCaches(): void {

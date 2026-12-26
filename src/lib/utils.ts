@@ -1,6 +1,6 @@
 import { clsx, type ClassValue } from 'clsx';
 import { twMerge } from 'tailwind-merge';
-import { Quotation, EventItem, Service, QuotationVariation, PaymentDetails, PaymentScheduleMode, PaymentScheduleSplit } from './types';
+import { Quotation, EventItem, Service, QuotationVariation, PaymentDetails, PaymentScheduleMode, PaymentScheduleSplit, StudioExpense, ExpenseCategory } from './types';
 import { generateSecureId } from './crypto';
 import { DEFAULT_SERVICES } from './defaults';
 
@@ -1381,5 +1381,177 @@ export function getQuotationPriceRangeDisplay(q: Quotation): {
     profitDisplay,
     hasRange: minPrice !== maxPrice,
     count: q.variations.length,
+  };
+}
+
+/**
+ * Extract timezone-safe YYYY-MM key from a date string.
+ */
+export function getYearMonthKey(dateStr?: string): string {
+  if (!dateStr) return '';
+  const match = String(dateStr).trim().match(/^(\d{4})-(\d{2})/);
+  if (match) return `${match[1]}-${match[2]}`;
+  const parsed = new Date(dateStr);
+  if (isNaN(parsed.getTime())) return '';
+  const y = parsed.getFullYear();
+  const m = String(parsed.getMonth() + 1).padStart(2, '0');
+  return `${y}-${m}`;
+}
+
+/**
+ * Single Source of Truth for cash received on a quotation.
+ */
+export function getQuotationPaidAmount(q: Quotation): number {
+  if (!q) return 0;
+  const txTotal = (q.payment?.transactions || []).reduce(
+    (sum, t) => sum + (Number(t.amount) || 0),
+    0
+  );
+  if (txTotal > 0) return txTotal;
+  return Number(q.payment?.advanceReceived) || 0;
+}
+
+/**
+ * Resolve the effective accounting date for a quotation's realized profit entry:
+ * uses latest recorded payment receipt date when available, falling back to event or quotation date.
+ */
+export function getQuotationEffectiveLedgerDate(q: Quotation): string {
+  const txDates = (q.payment?.transactions || [])
+    .map((t) => (t.date ? String(t.date).split('T')[0] : ''))
+    .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d))
+    .sort();
+  if (txDates.length > 0) {
+    return txDates[txDates.length - 1];
+  }
+  const eventDates = getQuotationEventDates(q);
+  if (eventDates.length > 0) {
+    return eventDates[0];
+  }
+  if (q.client?.quotationDate) {
+    return String(q.client.quotationDate).split('T')[0];
+  }
+  if (q.createdAt) {
+    return String(q.createdAt).split('T')[0];
+  }
+  return getTodayDateString();
+}
+
+export interface StudioFinancialSummary {
+  confirmedQuotations: Quotation[];
+  eventProfitEntries: StudioExpense[];
+  totalRealizedProfit: number;
+  projectedTotalProfit: number;
+  totalClientCashReceived: number;
+  operatingExpenses: StudioExpense[];
+  operatingExpensesTotal: number;
+  teamAdvances: StudioExpense[];
+  teamAdvancesTotal: number;
+  totalRecordedOutflows: number;
+  studioRemainingBalance: number;
+  projectedRemainingBalance: number;
+  netCashAfterOutflows: number;
+  coverageShortfall: number;
+}
+
+/**
+ * Single Source of Truth reconciling confirmed/completed quotations and studio expenses.
+ * Team advances (`team_advance`) are tracked separately from operating studio overhead so crew/editing
+ * payouts already deducted inside quotation internal costs are not double-deducted from profit.
+ */
+export function computeStudioFinancialSummary(
+  quotations: Quotation[],
+  expenses: StudioExpense[],
+  srvs?: Service[],
+  filterYearMonth?: string
+): StudioFinancialSummary {
+  const allConfirmed = (quotations || []).filter(
+    (q) => q.status === 'confirmed' || q.status === 'completed'
+  );
+
+  const scopedQuotations = filterYearMonth
+    ? allConfirmed.filter((q) => getYearMonthKey(getQuotationEffectiveLedgerDate(q)) === filterYearMonth)
+    : allConfirmed;
+
+  const scopedExpenses = filterYearMonth
+    ? (expenses || []).filter((e) => getYearMonthKey(e.date) === filterYearMonth)
+    : (expenses || []);
+
+  let totalRealizedProfit = 0;
+  let projectedTotalProfit = 0;
+  let totalClientCashReceived = 0;
+  let coverageShortfall = 0;
+
+  const eventProfitEntries: StudioExpense[] = scopedQuotations.map((q) => {
+    const breakdown = getQuotationCostBreakdown(q, srvs);
+    const paid = getQuotationPaidAmount(q);
+    const dateStr = getQuotationEffectiveLedgerDate(q);
+    const coverageCost = breakdown.eventCoverageCost;
+    const isCoverageCleared = paid >= coverageCost;
+    const coverageRemaining = Math.max(0, coverageCost - paid);
+
+    const realizedProfit = isCoverageCleared
+      ? Math.min(breakdown.netProfit, paid - coverageCost)
+      : 0;
+
+    totalRealizedProfit += realizedProfit;
+    projectedTotalProfit += breakdown.netProfit;
+    totalClientCashReceived += paid;
+    coverageShortfall += coverageRemaining;
+
+    const statusNote = isCoverageCleared
+      ? `Paid: ${formatCurrency(paid)} (Coverage Expenses: ${formatCurrency(coverageCost)} Cleared • Asal Profit: ${formatCurrency(realizedProfit)})`
+      : `Paid: ${formatCurrency(paid)} (Covering Event Costs: ${formatCurrency(coverageRemaining)} left to clear shoot expenses of ${formatCurrency(coverageCost)})`;
+
+    return {
+      id: `auto-profit-${q.id}`,
+      workspaceId: q.workspaceId || 'ws_user-super-admin',
+      amount: realizedProfit,
+      category: 'event_profit' as ExpenseCategory,
+      type: 'income',
+      quotationId: q.id,
+      quotationNumber: q.quotationNumber,
+      clientName: q.client?.name,
+      date: dateStr,
+      personName: q.client?.name ? `${q.client.name}` : 'Confirmed Client',
+      paymentMethod: 'bank_transfer',
+      description: `Event Profit: ${q.client?.name || 'Client'} (${q.quotationNumber || 'SS-2026'}) — Package: ${formatCurrency(breakdown.sellingPrice)} − Coverage Costs: ${formatCurrency(coverageCost)} • ${statusNote}`,
+      reference: q.quotationNumber,
+      createdAt: q.createdAt || new Date().toISOString(),
+      updatedAt: q.updatedAt || new Date().toISOString(),
+    };
+  });
+
+  const operatingExpenses = scopedExpenses.filter((e) => e.category !== 'team_advance');
+  const teamAdvances = scopedExpenses.filter((e) => e.category === 'team_advance');
+
+  const operatingExpensesTotal = operatingExpenses.reduce(
+    (sum, e) => sum + (Number(e.amount) || 0),
+    0
+  );
+  const teamAdvancesTotal = teamAdvances.reduce(
+    (sum, e) => sum + (Number(e.amount) || 0),
+    0
+  );
+  const totalRecordedOutflows = operatingExpensesTotal + teamAdvancesTotal;
+
+  const studioRemainingBalance = totalRealizedProfit - operatingExpensesTotal;
+  const projectedRemainingBalance = projectedTotalProfit - operatingExpensesTotal;
+  const netCashAfterOutflows = totalClientCashReceived - totalRecordedOutflows;
+
+  return {
+    confirmedQuotations: scopedQuotations,
+    eventProfitEntries,
+    totalRealizedProfit,
+    projectedTotalProfit,
+    totalClientCashReceived,
+    operatingExpenses,
+    operatingExpensesTotal,
+    teamAdvances,
+    teamAdvancesTotal,
+    totalRecordedOutflows,
+    studioRemainingBalance,
+    projectedRemainingBalance,
+    netCashAfterOutflows,
+    coverageShortfall,
   };
 }

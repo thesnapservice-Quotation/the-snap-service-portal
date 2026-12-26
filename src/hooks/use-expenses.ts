@@ -3,20 +3,31 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { StudioExpense, ExpenseCategory } from '@/lib/types';
 import { storage } from '@/lib/storage';
-import { apiFetchExpenses, apiSaveExpense, apiDeleteExpense } from '@/lib/api-client';
+import { apiFetchExpenses, apiSaveExpenseWithStatus, apiDeleteExpense, clearApiClientCaches } from '@/lib/api-client';
 import { useAuth } from './use-auth';
 import { generateSecureId } from '@/lib/crypto';
 
+function getWorkspaceLocalExpenses(workspaceId: string): StudioExpense[] {
+  const targetWs = storage.resolveWorkspaceKey(workspaceId);
+  return storage.getExpenses().filter((e) => {
+    const eWs = e.workspaceId ? storage.resolveWorkspaceKey(e.workspaceId) : 'ws_user-super-admin';
+    return eWs === targetWs;
+  });
+}
+
 export function useExpenses() {
   const { currentUser } = useAuth();
+  const activeWorkspace = currentUser?.workspaceId || (currentUser?.id ? `ws_${currentUser.id}` : 'ws_user-super-admin');
+
   const [expenses, setExpenses] = useState<StudioExpense[]>(() => {
     if (typeof window === 'undefined') return [];
-    return storage.getExpenses();
+    const u = storage.getCurrentUser();
+    const initWs = u?.workspaceId || (u?.id ? `ws_${u.id}` : 'ws_user-super-admin');
+    return getWorkspaceLocalExpenses(initWs);
   });
   const [loading, setLoading] = useState(true);
+  const [syncWarning, setSyncWarning] = useState('');
   const isInitialMount = useRef(true);
-
-  const activeWorkspace = currentUser?.workspaceId || (currentUser?.id ? `ws_${currentUser.id}` : 'ws_user-super-admin');
 
   // Load from cloud as authoritative; fallback to local storage only if offline/error
   const refreshExpenses = useCallback(async (isSilent = false) => {
@@ -25,8 +36,7 @@ export function useExpenses() {
     }
     try {
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
-        const local = storage.getExpenses();
-        setExpenses(local);
+        setExpenses(getWorkspaceLocalExpenses(activeWorkspace));
         return;
       }
 
@@ -35,16 +45,11 @@ export function useExpenses() {
         storage.setWorkspaceExpenses(activeWorkspace, cloud);
         setExpenses(cloud);
       } else {
-        const local = storage.getExpenses().filter((e) => {
-          const eWs = e.workspaceId || 'ws_user-super-admin';
-          return eWs === activeWorkspace;
-        });
-        setExpenses(local);
+        setExpenses(getWorkspaceLocalExpenses(activeWorkspace));
       }
     } catch (e) {
       console.error('Error refreshing expenses:', e);
-      const local = storage.getExpenses();
-      setExpenses(local);
+      setExpenses(getWorkspaceLocalExpenses(activeWorkspace));
     } finally {
       isInitialMount.current = false;
       setLoading(false);
@@ -58,16 +63,29 @@ export function useExpenses() {
       refreshExpenses(true);
     };
 
+    const handleUserSwitch = () => {
+      clearApiClientCaches();
+      refreshExpenses(false);
+    };
+
+    const handleVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        refreshExpenses(true);
+      }
+    };
+
     window.addEventListener('snap_expenses_updated', handleLocalUpdate);
     window.addEventListener('storage', handleLocalUpdate);
-    window.addEventListener('snap_user_switched', handleLocalUpdate);
+    window.addEventListener('snap_user_switched', handleUserSwitch);
     window.addEventListener('focus', handleLocalUpdate);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
 
     return () => {
       window.removeEventListener('snap_expenses_updated', handleLocalUpdate);
       window.removeEventListener('storage', handleLocalUpdate);
-      window.removeEventListener('snap_user_switched', handleLocalUpdate);
+      window.removeEventListener('snap_user_switched', handleUserSwitch);
       window.removeEventListener('focus', handleLocalUpdate);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
   }, [refreshExpenses]);
 
@@ -87,10 +105,11 @@ export function useExpenses() {
       setExpenses((prev) => [newExpense, ...prev.filter((e) => e.id !== newExpense.id)]);
 
       // 2. Cloud Save
-      try {
-        await apiSaveExpense(newExpense);
-      } catch (e) {
-        console.error('Failed to sync new expense to cloud:', e);
+      const { synced } = await apiSaveExpenseWithStatus(newExpense);
+      if (synced) {
+        setSyncWarning('');
+      } else {
+        setSyncWarning('Saved on this device only — cloud database sync failed. Check your connection and refresh/resave.');
       }
 
       return newExpense;
@@ -112,10 +131,11 @@ export function useExpenses() {
         prev.map((e) => (e.id === updated.id ? updated : e))
       );
 
-      try {
-        await apiSaveExpense(updated);
-      } catch (e) {
-        console.error('Failed to sync updated expense to cloud:', e);
+      const { synced } = await apiSaveExpenseWithStatus(updated);
+      if (synced) {
+        setSyncWarning('');
+      } else {
+        setSyncWarning('Updated on this device only — cloud database sync failed.');
       }
 
       return updated;
@@ -129,13 +149,14 @@ export function useExpenses() {
       storage.deleteExpense(id);
       setExpenses((prev) => prev.filter((e) => e.id !== id));
 
-      try {
-        await apiDeleteExpense(id, activeWorkspace);
-      } catch (e) {
-        console.error('Failed to delete expense from cloud:', e);
+      const synced = await apiDeleteExpense(id, activeWorkspace);
+      if (synced) {
+        setSyncWarning('');
+      } else {
+        setSyncWarning('Deleted locally only — cloud delete failed. Please check connection.');
       }
 
-      return true;
+      return synced;
     },
     [activeWorkspace]
   );
@@ -188,6 +209,8 @@ export function useExpenses() {
   return {
     expenses,
     loading,
+    syncWarning,
+    clearSyncWarning: () => setSyncWarning(''),
     addExpense,
     updateExpense,
     deleteExpense,

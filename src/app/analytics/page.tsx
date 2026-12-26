@@ -5,7 +5,7 @@ import { useQuotations } from '@/hooks/use-quotations';
 import { useExpenses } from '@/hooks/use-expenses';
 import { useServices } from '@/hooks/use-services';
 import { useProfitPrivacy } from '@/context/profit-privacy-context';
-import { formatCurrency, formatDate, calculateQuotationInternalCost, calculateQuotationNetProfit } from '@/lib/utils';
+import { formatCurrency, formatDate, getQuotationCostBreakdown, getQuotationPaidAmount, computeStudioFinancialSummary } from '@/lib/utils';
 import { Quotation } from '@/lib/types';
 import { PaymentLedgerModal } from '@/components/quotation/payment-ledger-modal';
 import { DateRangePicker, DateRange, computePresetRange } from '@/components/analytics/date-range-picker';
@@ -36,7 +36,7 @@ import {
 import Link from 'next/link';
 
 export default function StudioAnalyticsPage() {
-  const { quotations, loading: quotationsLoading, refreshQuotations } = useQuotations();
+  const { quotations, loading: quotationsLoading, saveQuotationWithStatus } = useQuotations();
   const { expenses, loading: expensesLoading, totalExpenses, totalTeamAdvances } = useExpenses();
   const isSyncing = quotationsLoading || expensesLoading;
   const { services } = useServices();
@@ -61,15 +61,11 @@ export default function StudioAnalyticsPage() {
   };
 
   const getEventExpenses = (q: Quotation): number => {
-    return calculateQuotationInternalCost(q, services);
+    return getQuotationCostBreakdown(q, services).totalInternalCost;
   };
 
   const getReceivedAmount = (q: Quotation): number => {
-    // Single Source of Truth: Live Payment Ledger transactions
-    if (q.payment?.transactions && q.payment.transactions.length > 0) {
-      return q.payment.transactions.reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
-    }
-    return Number(q.payment?.advanceReceived) || 0;
+    return getQuotationPaidAmount(q);
   };
 
   // Date range filter helper
@@ -141,28 +137,21 @@ export default function StudioAnalyticsPage() {
     return clientName.includes(term) || quoteNum.includes(term) || eventDates.includes(term);
   });
 
-  // Date Range filter helper for Studio Expenses & Team Advances
+  // Date Range filter helper for Studio Expenses & Team Advances (YYYY-MM-DD safe comparison)
   const isExpenseInDateRange = (exp: any): boolean => {
     if (!dateRange.startDate && !dateRange.endDate) return true;
-    const expTime = new Date(exp.date).getTime();
-    if (isNaN(expTime)) return true;
+    const rawDate = typeof exp.date === 'string' ? exp.date.split('T')[0] : '';
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(rawDate)) return true;
 
-    if (dateRange.startDate) {
-      const startTime = new Date(dateRange.startDate).getTime();
-      if (expTime < startTime) return false;
-    }
-    if (dateRange.endDate) {
-      const endTime = new Date(dateRange.endDate + 'T23:59:59.999Z').getTime();
-      if (expTime > endTime) return false;
-    }
+    if (dateRange.startDate && rawDate < dateRange.startDate) return false;
+    if (dateRange.endDate && rawDate > dateRange.endDate) return false;
     return true;
   };
 
   const targetExpensesList = expenses.filter(isExpenseInDateRange);
-  const aggregateLedgerExpenses = targetExpensesList.reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
-  const aggregateTeamAdvancesFiltered = targetExpensesList
-    .filter((e) => e.category === 'team_advance')
-    .reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
+  const studioSummary = computeStudioFinancialSummary(targetQuotations, targetExpensesList, services);
+  const aggregateLedgerExpenses = studioSummary.operatingExpensesTotal;
+  const aggregateTeamAdvancesFiltered = studioSummary.teamAdvancesTotal;
 
   // Top Aggregate KPI Calculations (Synchronized with Studio Expenses & Team Ledger):
   // 1. Event Total Amount
@@ -171,18 +160,18 @@ export default function StudioAnalyticsPage() {
   // 2. Event Direct Internal Quoted Costs
   const aggregateEventExpenses = targetQuotations.reduce((sum, q) => sum + getEventExpenses(q), 0);
 
-  // 3. Total Studio Expenses & Team Advances (From Expenses Ledger)
+  // 3. Operating Studio Expenses (Excludes team_advance already inside event costs)
   const totalOutflowExpenses = aggregateLedgerExpenses;
 
   // 4. Client Inflow Received = Synced from Live Payment Ledger
-  const aggregateReceived = targetQuotations.reduce((sum, q) => sum + getReceivedAmount(q), 0);
+  const aggregateReceived = studioSummary.totalClientCashReceived;
 
-  // 5. Net Studio Profit (Inflow - Studio Expenses & Advances) -> EXACT SYNC WITH EXPENSES & TEAM LEDGER
-  const netStudioProfit = aggregateReceived - totalOutflowExpenses;
+  // 5. Net Studio Cash Surplus after all recorded outflows (Operating + Team Advances)
+  const netStudioProfit = studioSummary.netCashAfterOutflows;
   const netStudioProfitMargin = aggregateReceived > 0 ? (netStudioProfit / aggregateReceived) * 100 : 0;
 
   // 6. Projected Net Profit (Total Quoted - Direct Event Costs)
-  const projectedProfit = aggregateEventTotal - (aggregateEventExpenses || totalOutflowExpenses);
+  const projectedProfit = studioSummary.projectedTotalProfit;
   const projectedProfitMargin = aggregateEventTotal > 0 ? (projectedProfit / aggregateEventTotal) * 100 : 0;
 
   // 7. Pending Amount = Event Total - Total Received
@@ -410,23 +399,32 @@ export default function StudioAnalyticsPage() {
 
         <div className="flex items-center gap-3 text-xs shrink-0 flex-wrap">
           <div className="bg-white px-3 py-1.5 rounded-xl border border-slate-200 shadow-2xs">
-            <span className="text-[10px] text-slate-400 font-bold block uppercase">Total Event Profit</span>
-            <span className="font-serif font-bold text-emerald-700 text-sm">
-              {isProfitUnlocked ? formatCurrency(aggregateEventTotal - aggregateEventExpenses) : '••••••'}
+            <span className="text-[10px] text-slate-400 font-bold block uppercase">Realized Event Profit</span>
+            <span className="font-serif font-bold text-emerald-700 text-sm block">
+              {isProfitUnlocked ? formatCurrency(studioSummary.totalRealizedProfit) : '••••••'}
+            </span>
+            <span className="text-[9px] text-slate-400">
+              Proj: {isProfitUnlocked ? formatCurrency(studioSummary.projectedTotalProfit) : '••••••'}
             </span>
           </div>
 
           <div className="bg-white px-3 py-1.5 rounded-xl border border-slate-200 shadow-2xs">
-            <span className="text-[10px] text-slate-400 font-bold block uppercase">Studio Expenses</span>
-            <span className="font-serif font-bold text-rose-600 text-sm">
-              {formatCurrency(aggregateLedgerExpenses)}
+            <span className="text-[10px] text-slate-400 font-bold block uppercase">Operating Expenses</span>
+            <span className="font-serif font-bold text-rose-600 text-sm block">
+              {formatCurrency(studioSummary.operatingExpensesTotal)}
+            </span>
+            <span className="text-[9px] text-slate-400">
+              +{formatCurrency(aggregateTeamAdvancesFiltered)} Team Adv.
             </span>
           </div>
 
           <div className="bg-[#0D4F4F] text-[#D4AF37] px-3.5 py-1.5 rounded-xl border border-[#D4AF37]/50 shadow-2xs">
             <span className="text-[10px] text-[#C3DFDF] font-bold block uppercase">Studio Remaining Balance</span>
-            <span className="font-serif font-bold text-emerald-300 text-sm">
-              {isProfitUnlocked ? formatCurrency((aggregateEventTotal - aggregateEventExpenses) - aggregateLedgerExpenses) : '••••••'}
+            <span className={`font-serif font-bold text-sm block ${studioSummary.studioRemainingBalance >= 0 ? 'text-emerald-300' : 'text-rose-300'}`}>
+              {isProfitUnlocked ? formatCurrency(studioSummary.studioRemainingBalance) : '••••••'}
+            </span>
+            <span className="text-[9px] text-[#C3DFDF]">
+              Proj: {isProfitUnlocked ? formatCurrency(studioSummary.projectedRemainingBalance) : '••••••'}
             </span>
           </div>
 
@@ -640,15 +638,10 @@ export default function StudioAnalyticsPage() {
       {ledgerModalQuotation && (
         <PaymentLedgerModal
           isOpen={!!ledgerModalQuotation}
-          onClose={() => {
-            setLedgerModalQuotation(null);
-            refreshQuotations();
-          }}
+          onClose={() => setLedgerModalQuotation(null)}
           quotation={ledgerModalQuotation}
-          onQuotationUpdate={(updated) => {
-            setLedgerModalQuotation(updated);
-            refreshQuotations();
-          }}
+          onSaveQuotation={saveQuotationWithStatus}
+          onQuotationUpdate={(updated) => setLedgerModalQuotation(updated)}
         />
       )}
     </div>

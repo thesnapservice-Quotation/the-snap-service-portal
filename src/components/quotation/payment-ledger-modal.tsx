@@ -3,7 +3,7 @@
 import React, { useState, useEffect } from 'react';
 import { Quotation, PaymentTransaction, PaymentMethod } from '@/lib/types';
 import { storage } from '@/lib/storage';
-import { apiSaveQuotation } from '@/lib/api-client';
+import { apiSaveQuotationWithStatus } from '@/lib/api-client';
 import { formatCurrency, getTodayDateString, normalizePaymentSchedule } from '@/lib/utils';
 import { generateSecureId } from '@/lib/crypto';
 import { 
@@ -31,6 +31,7 @@ interface PaymentLedgerModalProps {
   onClose: () => void;
   quotation: Quotation;
   onQuotationUpdate: (updated: Quotation) => void;
+  onSaveQuotation?: (updated: Quotation) => Promise<{ quotation: Quotation; synced: boolean }>;
 }
 
 export function PaymentLedgerModal({
@@ -38,6 +39,7 @@ export function PaymentLedgerModal({
   onClose,
   quotation,
   onQuotationUpdate,
+  onSaveQuotation,
 }: PaymentLedgerModalProps) {
   const [transactions, setTransactions] = useState<PaymentTransaction[]>(
     quotation.payment?.transactions || []
@@ -57,6 +59,8 @@ export function PaymentLedgerModal({
   const [editNotes, setEditNotes] = useState<string>('');
 
   const [savingMsg, setSavingMsg] = useState<string>('');
+  const [saveWarningMsg, setSaveWarningMsg] = useState<string>('');
+  const [isSyncing, setIsSyncing] = useState<boolean>(false);
 
   if (!isOpen) return null;
 
@@ -79,6 +83,8 @@ export function PaymentLedgerModal({
   );
 
   const syncAndSave = async (newTxList: PaymentTransaction[]) => {
+    if (isSyncing) return;
+    setIsSyncing(true);
     const calcPaid = newTxList.reduce((sum, t) => sum + (Number(t.amount) || 0), 0);
     const calcBalance = Math.max(0, grandTotal - calcPaid);
 
@@ -123,11 +129,29 @@ export function PaymentLedgerModal({
     };
 
     setTransactions(newTxList);
-    storage.saveQuotationLocally(updated);
-    onQuotationUpdate(updated);
+    setSaveWarningMsg('');
+    setSavingMsg('⏳ Saving payment & syncing to cloud...');
 
-    setSavingMsg('✅ Saved and synced live!');
-    setTimeout(() => setSavingMsg(''), 2500);
+    try {
+      const { quotation: savedQuotation, synced } = onSaveQuotation
+        ? await onSaveQuotation(updated)
+        : await apiSaveQuotationWithStatus(updated);
+      if (!onSaveQuotation) {
+        storage.saveQuotationLocally(savedQuotation);
+      }
+      onQuotationUpdate(savedQuotation);
+
+      if (synced) {
+        setSaveWarningMsg('');
+        setSavingMsg('✅ Saved and synced live!');
+        setTimeout(() => setSavingMsg(''), 2500);
+      } else {
+        setSavingMsg('');
+        setSaveWarningMsg('Saved locally on this device only — cloud database sync failed. Please check internet and retry.');
+      }
+    } finally {
+      setIsSyncing(false);
+    }
   };
 
   useEffect(() => {
@@ -277,6 +301,11 @@ export function PaymentLedgerModal({
         {/* Modal Body */}
         <div className="p-5 md:p-6 overflow-y-auto space-y-6 flex-1 text-slate-800">
           {/* Status Message Notification */}
+          {saveWarningMsg && (
+            <div className="p-3 bg-amber-50 border border-amber-300 text-amber-900 text-xs rounded-xl font-semibold">
+              ⚠️ {saveWarningMsg}
+            </div>
+          )}
           {savingMsg && (
             <div className="p-3 bg-emerald-50 border border-emerald-300 text-emerald-800 text-xs rounded-xl font-bold flex items-center justify-between animate-pulse">
               <span>{savingMsg}</span>
@@ -461,9 +490,10 @@ export function PaymentLedgerModal({
               <div className="flex items-end">
                 <button
                   type="submit"
-                  className="w-full py-2.5 rounded-xl bg-gradient-to-r from-[#0D4F4F] to-[#093A3A] text-[#D4AF37] font-bold text-xs shadow-md hover:brightness-110 transition-all flex items-center justify-center gap-1.5"
+                  disabled={isSyncing}
+                  className="w-full py-2.5 rounded-xl bg-gradient-to-r from-[#0D4F4F] to-[#093A3A] text-[#D4AF37] font-bold text-xs shadow-md hover:brightness-110 transition-all flex items-center justify-center gap-1.5 disabled:opacity-60"
                 >
-                  <Plus className="w-4 h-4" /> Add Payment
+                  <Plus className="w-4 h-4" /> {isSyncing ? 'Saving...' : 'Add Payment'}
                 </button>
               </div>
 

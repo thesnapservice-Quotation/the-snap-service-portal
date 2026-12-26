@@ -46,6 +46,7 @@ export default function QuotationsListPage() {
     trashQuotations, 
     loading, 
     saveQuotation, 
+    saveQuotationWithStatus,
     deleteQuotation, 
     restoreFromTrash, 
     permanentlyDeleteQuotation, 
@@ -1257,10 +1258,8 @@ export default function QuotationsListPage() {
           isOpen={!!selectedLedgerQuote}
           quotation={selectedLedgerQuote}
           onClose={() => setSelectedLedgerQuote(null)}
-          onQuotationUpdate={(updated) => {
-            saveQuotation(updated);
-            setSelectedLedgerQuote(updated);
-          }}
+          onSaveQuotation={saveQuotationWithStatus}
+          onQuotationUpdate={(updated) => setSelectedLedgerQuote(updated)}
         />
       )}
 
