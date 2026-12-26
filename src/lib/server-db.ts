@@ -383,16 +383,17 @@ export async function getQuotationsFromDb(workspaceId?: string): Promise<Quotati
 export async function getQuotationFromDb(idOrNumber: string): Promise<Quotation | null> {
   if (!idOrNumber) return null;
   const cleanKey = idOrNumber.trim().toLowerCase();
+  const isUniqueId = cleanKey.startsWith('quote-');
+  let dbReachable = false;
 
-  // 1. Immediate in-memory lookup (0 network cost)
-  const cached = memoryStore.get(cleanKey);
-  if (cached) return cached;
-
-  // 2. Direct Supabase Query
+  // 1. Direct authoritative Supabase REST query (never return stale isolate memoryStore ahead of DB)
   if (SUPABASE_URL && SUPABASE_KEY) {
     try {
-      const endpoint = `${SUPABASE_URL}/rest/v1/quotations?or=(id.eq.${encodeURIComponent(cleanKey)},quotation_number.ilike.${encodeURIComponent(cleanKey)})&select=*&limit=1`;
-      const res = await fetch(endpoint, {
+      const filter = isUniqueId
+        ? `id=eq.${encodeURIComponent(idOrNumber.trim())}`
+        : `or=(id.eq.${encodeURIComponent(cleanKey)},quotation_number.ilike.${encodeURIComponent(cleanKey)})`;
+      const endpoint = `${SUPABASE_URL}/rest/v1/quotations?${filter}&id=not.like.sys*&select=*&limit=1`;
+      const res = await fetchWithTimeout(endpoint, {
         headers: {
           'apikey': SUPABASE_KEY,
           'Authorization': `Bearer ${SUPABASE_KEY}`,
@@ -401,11 +402,11 @@ export async function getQuotationFromDb(idOrNumber: string): Promise<Quotation 
         cache: 'no-store',
       });
       if (res.ok) {
+        dbReachable = true;
         const rows = await res.json();
         if (Array.isArray(rows) && rows.length > 0) {
           const q = parseSupabaseRow(rows[0]);
           if (q.id) memoryStore.set(q.id.toLowerCase(), q);
-          if (q.quotationNumber) memoryStore.set(q.quotationNumber.toLowerCase(), q);
           return q;
         }
       }
@@ -414,14 +415,25 @@ export async function getQuotationFromDb(idOrNumber: string): Promise<Quotation 
     }
   }
 
-  const all = await getQuotationsFromDb();
-  return (
-    all.find(
-      (q) =>
-        (q.id && q.id.toLowerCase() === cleanKey) ||
-        (q.quotationNumber && q.quotationNumber.toLowerCase() === cleanKey)
-    ) || null
-  );
+  // 2. Fallback to quotations list / DB if not found by direct REST
+  try {
+    const all = await getQuotationsFromDb();
+    dbReachable = true;
+    return (
+      all.find(
+        (q) =>
+          (q.id && q.id.toLowerCase() === cleanKey) ||
+          (q.quotationNumber && q.quotationNumber.toLowerCase() === cleanKey)
+      ) || null
+    );
+  } catch (err) {
+    // 3. Only return memoryStore if Supabase itself is temporarily unreachable
+    if (!dbReachable) {
+      const cached = memoryStore.get(cleanKey);
+      if (cached) return cached;
+    }
+    throw err;
+  }
 }
 
 /**
@@ -574,7 +586,14 @@ export async function saveQuotationToDb(quotation: Quotation): Promise<Quotation
     ? incomingTx
     : existingTx;
 
-  const finalPaid = finalTx.reduce((sum: number, t: any) => sum + (Number(t.amount) || 0), 0);
+  const txPaid = finalTx.reduce((sum: number, t: any) => sum + (Number(t.amount) || 0), 0);
+  // Preserve manual advanceReceived entered in Quotation Editor when no Payment Ledger transactions exist;
+  // if existing transactions were explicitly deleted (`incomingTx = []`), reflect 0 instead of restoring stale amount.
+  const incomingClearedTx = Array.isArray(incomingTx) && incomingTx.length === 0 && existingTx.length > 0;
+  const manualAdvance = incomingClearedTx
+    ? 0
+    : Math.max(0, Number(quotation.payment?.advanceReceived ?? existingRecord?.payment?.advanceReceived) || 0);
+  const finalPaid = finalTx.length > 0 ? txPaid : manualAdvance;
   const finalGrandTotal = Number(quotation.payment?.grandTotal ?? existingRecord?.payment?.grandTotal) || 0;
   const finalBalance = Math.max(0, finalGrandTotal - finalPaid);
   let finalPaymentStatus: 'unpaid' | 'partially_paid' | 'paid_in_full' = 'unpaid';
@@ -1884,35 +1903,22 @@ export async function getClientReviewsFromDb(): Promise<ClientStory[]> {
 
   const recordId = 'sys_client_reviews';
 
-  // 1. Try Supabase SDK
-  try {
-    const { data, error } = await supabase
-      .from('quotations')
-      .select('full_data')
-      .eq('id', recordId)
-      .single();
-
-    if (!error && data?.full_data?.reviews && Array.isArray(data.full_data.reviews)) {
-      const sorted = (data.full_data.reviews as ClientStory[]).sort(
-        (a, b) => (a.order || 0) - (b.order || 0)
-      );
-      cachedClientReviews = sorted;
-      return sorted;
-    }
-  } catch {}
-
-  // 2. Try Supabase REST fallback
+  // Try single bounded Supabase REST request first (avoids running two sequential 2.5MB queries on edge timeouts)
   if (SUPABASE_URL && SUPABASE_KEY) {
     try {
-      const endpoint = `${SUPABASE_URL}/rest/v1/quotations?id=eq.${encodeURIComponent(recordId)}&select=full_data`;
-      const res = await fetch(endpoint, {
-        headers: {
-          apikey: SUPABASE_KEY,
-          Authorization: `Bearer ${SUPABASE_KEY}`,
-          'Content-Type': 'application/json',
+      const endpoint = `${SUPABASE_URL}/rest/v1/quotations?id=eq.${encodeURIComponent(recordId)}&select=full_data&limit=1`;
+      const res = await fetchWithTimeout(
+        endpoint,
+        {
+          headers: {
+            apikey: SUPABASE_KEY,
+            Authorization: `Bearer ${SUPABASE_KEY}`,
+            'Content-Type': 'application/json',
+          },
+          cache: 'no-store',
         },
-        cache: 'no-store',
-      });
+        22000
+      );
       if (res.ok) {
         const rows = await res.json();
         if (rows && rows[0]?.full_data?.reviews && Array.isArray(rows[0].full_data.reviews)) {
@@ -1923,11 +1929,12 @@ export async function getClientReviewsFromDb(): Promise<ClientStory[]> {
           return sorted;
         }
       }
-    } catch {}
+    } catch (e) {
+      console.error('Error fetching client reviews from Supabase:', e);
+    }
   }
 
-  // Fallback to default client stories
-  cachedClientReviews = DEFAULT_CLIENT_STORIES;
+  // Fallback to default client stories without crashing with 503
   return DEFAULT_CLIENT_STORIES;
 }
 

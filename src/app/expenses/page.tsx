@@ -288,9 +288,11 @@ export default function ExpensesPage() {
     > = {};
 
     // Populate registered users
+    const registeredTeamKeys = new Set<string>();
     users.forEach((u) => {
       if (u.role === 'super_admin') return;
       const key = u.name.trim().toLowerCase();
+      registeredTeamKeys.add(key);
       map[key] = {
         personName: u.name,
         totalAdvances: 0,
@@ -301,10 +303,10 @@ export default function ExpensesPage() {
       };
     });
 
-    // Populate only crew/team payout expenses (avoid mixing Ads/Gear/Rent cards into Team Member Ledgers)
+    // Populate only crew/team payout expenses (avoid mixing Ads/Gear/Rent/Personal 'other' into Team Member Ledgers)
     expenses.forEach((exp) => {
       const key = (exp.personName || '').trim().toLowerCase();
-      const isTeamUser = Boolean(key && map[key]);
+      const isTeamUser = Boolean(key && registeredTeamKeys.has(key));
       if (!isTeamPayoutCategory(exp.category) && !isTeamUser) return;
 
       const name = (exp.personName || '').trim() || 'General Team Payout';

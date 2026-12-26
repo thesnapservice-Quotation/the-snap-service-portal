@@ -116,18 +116,22 @@ function NewQuotationContent() {
 
   // Re-synchronize when editId changes
   useEffect(() => {
-    if (editId) {
-      const existing = storage.getQuotationById(editId);
-      if (existing) {
-        setQuotation(existing);
-      }
-      apiFetchQuotationById(editId).then((fromDb) => {
-        if (fromDb) {
-          setQuotation(fromDb);
-          storage.saveQuotationLocally(fromDb);
-        }
-      });
+    if (!editId) return;
+    let isMounted = true;
+    const existing = storage.getQuotationById(editId);
+    if (existing) {
+      setQuotation(existing);
     }
+    apiFetchQuotationById(editId).then((fromDb) => {
+      if (fromDb && isMounted) {
+        setHasSavedToCloud(true);
+        setQuotation(fromDb);
+        storage.saveQuotationLocally(fromDb);
+      }
+    });
+    return () => {
+      isMounted = false;
+    };
   }, [editId]);
 
   // Keep grand total and balance calculated automatically whenever events or inclusions change

@@ -7,7 +7,7 @@ import { Quotation, AdditionalExpense, Service, SelectedService, CrewMemberCost,
 import { storage } from '@/lib/storage';
 import { formatCurrency, formatDate, formatEventTiming, computeDefaultVideoEditingCost, getDefaultAlbumUnitCost, mergeVariationIntoQuotation } from '@/lib/utils';
 import { generateSecureId } from '@/lib/crypto';
-import { apiFetchQuotationById, apiSaveQuotation } from '@/lib/api-client';
+import { apiFetchQuotationById, apiSaveQuotationWithStatus } from '@/lib/api-client';
 import { sortEventsInSequence } from '@/components/quotation/quotation-preview';
 import { useSettings } from '@/hooks/use-settings';
 import { useQuotations } from '@/hooks/use-quotations';
@@ -525,19 +525,20 @@ export default function QuotationComparePage() {
     setQuotation(updatedQuotation);
     setSaveSuccessMsg('Saving profit analysis to cloud database...');
 
-    try {
-      await apiSaveQuotation(updatedQuotation);
+    const { quotation: cloudSaved, synced } = await apiSaveQuotationWithStatus(updatedQuotation);
+    if (synced) {
+      setQuotation(cloudSaved);
+      storage.saveQuotationLocally(cloudSaved);
       setSaveSuccessMsg('✅ Internal profit analysis saved to database successfully!');
-    } catch (e) {
-      console.error('Error syncing profit analysis to database', e);
-      setSaveSuccessMsg('✅ Profit analysis saved locally!');
+    } else {
+      setSaveSuccessMsg('⚠️ Saved locally on this device only — cloud database sync failed. Please check internet & click Save again.');
     }
 
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new Event('snap_quotation_updated'));
     }
 
-    setTimeout(() => setSaveSuccessMsg(''), 3000);
+    setTimeout(() => setSaveSuccessMsg(''), 4000);
   };
 
   // Visual status indicator
