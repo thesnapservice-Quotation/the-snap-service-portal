@@ -5,10 +5,10 @@ import { useQuotations } from '@/hooks/use-quotations';
 import { useExpenses } from '@/hooks/use-expenses';
 import { useServices } from '@/hooks/use-services';
 import { useProfitPrivacy } from '@/context/profit-privacy-context';
-import { formatCurrency, formatDate, getQuotationCostBreakdown, getQuotationPaidAmount, computeStudioFinancialSummary } from '@/lib/utils';
+import { formatCurrency, formatDate, getQuotationCostBreakdown, getQuotationPaidAmount, getQuotationEventDates, computeStudioFinancialSummary } from '@/lib/utils';
 import { Quotation } from '@/lib/types';
 import { PaymentLedgerModal } from '@/components/quotation/payment-ledger-modal';
-import { DateRangePicker, DateRange, computePresetRange } from '@/components/analytics/date-range-picker';
+import { DateRangePicker, DateRange, computePresetRange, formatInputDate } from '@/components/analytics/date-range-picker';
 import { 
   Sparkles, 
   TrendingUp, 
@@ -68,58 +68,20 @@ export default function StudioAnalyticsPage() {
     return getQuotationPaidAmount(q);
   };
 
-  // Date range filter helper
+  // Date range filter helper: strictly filter quotations by their EVENT DATE(S), never quotation or payment dates
+  const effectiveEndDate = dateRange.endDate || dateRange.startDate;
+  const rangeStartStr = dateRange.startDate ? formatInputDate(dateRange.startDate) : '';
+  const rangeEndStr = effectiveEndDate ? formatInputDate(effectiveEndDate) : '';
+
   const isQuotationInDateRange = (q: Quotation): boolean => {
-    if (!dateRange.startDate && !dateRange.endDate) return true;
+    if (!rangeStartStr && !rangeEndStr) return true;
 
-    const startMs = dateRange.startDate ? new Date(dateRange.startDate).setHours(0, 0, 0, 0) : 0;
-    const endMs = dateRange.endDate ? new Date(dateRange.endDate).setHours(23, 59, 59, 999) : Infinity;
+    const eventDates = getQuotationEventDates(q);
+    if (eventDates.length === 0) return false;
 
-    // 1. Check event dates in q.events
-    if (q.events && q.events.length > 0) {
-      const hasMatchingEvent = q.events.some((e) => {
-        if (!e.eventDate) return false;
-        const d = new Date(e.eventDate).getTime();
-        return !isNaN(d) && d >= startMs && d <= endMs;
-      });
-      if (hasMatchingEvent) return true;
-    }
-
-    // 2. Check quotationDate
-    if (q.client?.quotationDate) {
-      const d = new Date(q.client.quotationDate).getTime();
-      if (!isNaN(d) && d >= startMs && d <= endMs) return true;
-    }
-
-    // 3. Check createdAt
-    if (q.createdAt) {
-      const d = new Date(q.createdAt).getTime();
-      if (!isNaN(d) && d >= startMs && d <= endMs) return true;
-    }
-
-    // 4. Check payment transactions dates
-    if (q.payment?.transactions && q.payment.transactions.length > 0) {
-      const hasMatchingTx = q.payment.transactions.some((tx) => {
-        if (!tx.date) return false;
-        const d = new Date(tx.date).getTime();
-        return !isNaN(d) && d >= startMs && d <= endMs;
-      });
-      if (hasMatchingTx) return true;
-    }
-
-    // 5. Try parsing dates in q.client.eventDates
-    if (q.client?.eventDates) {
-      const words = q.client.eventDates.match(/\d{4}-\d{2}-\d{2}/g);
-      if (words && words.length > 0) {
-        const match = words.some((w) => {
-          const d = new Date(w).getTime();
-          return !isNaN(d) && d >= startMs && d <= endMs;
-        });
-        if (match) return true;
-      }
-    }
-
-    return false;
+    return eventDates.some(
+      (d) => (!rangeStartStr || d >= rangeStartStr) && (!rangeEndStr || d <= rangeEndStr)
+    );
   };
 
   // Strictly filter to ONLY confirmed and completed bookings (no sent or draft quotations) & apply date range filter
@@ -159,12 +121,12 @@ export default function StudioAnalyticsPage() {
 
   // Date Range filter helper for Studio Expenses & Team Advances (YYYY-MM-DD safe comparison)
   const isExpenseInDateRange = (exp: any): boolean => {
-    if (!dateRange.startDate && !dateRange.endDate) return true;
+    if (!rangeStartStr && !rangeEndStr) return true;
     const rawDate = typeof exp.date === 'string' ? exp.date.split('T')[0] : '';
     if (!/^\d{4}-\d{2}-\d{2}$/.test(rawDate)) return true;
 
-    if (dateRange.startDate && rawDate < dateRange.startDate) return false;
-    if (dateRange.endDate && rawDate > dateRange.endDate) return false;
+    if (rangeStartStr && rawDate < rangeStartStr) return false;
+    if (rangeEndStr && rawDate > rangeEndStr) return false;
     return true;
   };
 

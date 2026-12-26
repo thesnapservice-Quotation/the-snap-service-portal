@@ -24,6 +24,7 @@ export type DatePresetKey =
   | 'last_week'
   | 'this_month'
   | 'last_month'
+  | 'next_month'
   | 'custom';
 
 export interface DateRange {
@@ -50,7 +51,14 @@ const PRESETS: { key: DatePresetKey; label: string }[] = [
   { key: 'last_week', label: 'Last week' },
   { key: 'this_month', label: 'This month' },
   { key: 'last_month', label: 'Last month' },
+  { key: 'next_month', label: 'Next month' },
 ];
+
+function parseLocalInputDate(val: string): Date | null {
+  const match = val.trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return null;
+  return new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+}
 
 function normalizeDate(d: Date): Date {
   const n = new Date(d);
@@ -110,7 +118,9 @@ export function computePresetRange(preset: DatePresetKey): { start: Date | null;
       const diff = today.getDate() - day + (day === 0 ? -6 : 1);
       const mon = new Date(today);
       mon.setDate(diff);
-      return { start: mon, end: today };
+      const sun = new Date(mon);
+      sun.setDate(mon.getDate() + 6);
+      return { start: mon, end: sun };
     }
 
     case 'last_week': {
@@ -125,12 +135,19 @@ export function computePresetRange(preset: DatePresetKey): { start: Date | null;
 
     case 'this_month': {
       const s = new Date(today.getFullYear(), today.getMonth(), 1);
-      return { start: s, end: today };
+      const e = new Date(today.getFullYear(), today.getMonth() + 1, 0);
+      return { start: s, end: e };
     }
 
     case 'last_month': {
       const s = new Date(today.getFullYear(), today.getMonth() - 1, 1);
       const e = new Date(today.getFullYear(), today.getMonth(), 0);
+      return { start: s, end: e };
+    }
+
+    case 'next_month': {
+      const s = new Date(today.getFullYear(), today.getMonth() + 1, 1);
+      const e = new Date(today.getFullYear(), today.getMonth() + 2, 0);
       return { start: s, end: e };
     }
 
@@ -228,9 +245,10 @@ export function DateRangePicker({ dateRange, onChange }: DateRangePickerProps) {
   };
 
   const handleApply = () => {
+    const resolvedEnd = tempEnd || tempStart;
     onChange({
       startDate: tempStart,
-      endDate: tempEnd,
+      endDate: resolvedEnd,
       preset: tempPreset,
     });
     setIsOpen(false);
@@ -285,7 +303,7 @@ export function DateRangePicker({ dateRange, onChange }: DateRangePickerProps) {
     }
 
     return (
-      <div className="w-56 sm:w-60 select-none">
+      <div className="w-full sm:w-56 select-none">
         {/* Month Header */}
         <div className="flex items-center justify-center pb-2 mb-2 border-b border-slate-100">
           <span className="font-bold text-xs text-slate-800">
@@ -359,12 +377,12 @@ export function DateRangePicker({ dateRange, onChange }: DateRangePickerProps) {
 
       {/* Popover Dropdown Modal */}
       {isOpen && (
-        <div className="absolute right-0 top-full mt-2 z-50 bg-white rounded-2xl shadow-2xl border border-slate-200 text-slate-800 w-[640px] max-w-[95vw] overflow-hidden animate-in fade-in zoom-in-95 duration-150">
+        <div className="absolute left-0 sm:left-auto sm:right-0 top-full mt-2 z-50 bg-white rounded-2xl shadow-2xl border border-slate-200 text-slate-800 w-[700px] max-w-[calc(100vw-1.5rem)] max-h-[85vh] overflow-y-auto animate-in fade-in zoom-in-95 duration-150">
           <div className="flex flex-col md:flex-row divide-y md:divide-y-0 md:divide-x divide-slate-100">
             {/* Left Column: Presets List */}
             <div className="w-full md:w-44 p-3 bg-slate-50/70 shrink-0 space-y-1">
               <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block px-2 pb-1">
-                Recently used
+                Event Date Filter
               </span>
               <div className="space-y-0.5 max-h-72 overflow-y-auto pr-1">
                 {PRESETS.map((p) => {
@@ -397,7 +415,7 @@ export function DateRangePicker({ dateRange, onChange }: DateRangePickerProps) {
             </div>
 
             {/* Right Column: Dual Month Interactive Calendar */}
-            <div className="p-3.5 flex-1 space-y-3">
+            <div className="p-3.5 flex-1 min-w-0 space-y-3">
               {/* Navigation Header */}
               <div className="flex items-center justify-between pb-1">
                 <button
@@ -440,7 +458,9 @@ export function DateRangePicker({ dateRange, onChange }: DateRangePickerProps) {
                 value={formatInputDate(tempStart)}
                 onChange={(e) => {
                   setTempPreset('custom');
-                  setTempStart(e.target.value ? new Date(e.target.value) : null);
+                  const parsed = e.target.value ? parseLocalInputDate(e.target.value) : null;
+                  setTempStart(parsed);
+                  if (parsed) setViewDate(parsed);
                 }}
                 className="px-2 py-1 bg-white border border-slate-300 rounded-lg text-xs font-mono font-medium focus:ring-1 focus:ring-[#0D4F4F] focus:outline-none"
               />
@@ -450,7 +470,9 @@ export function DateRangePicker({ dateRange, onChange }: DateRangePickerProps) {
                 value={formatInputDate(tempEnd)}
                 onChange={(e) => {
                   setTempPreset('custom');
-                  setTempEnd(e.target.value ? new Date(e.target.value) : null);
+                  const parsed = e.target.value ? parseLocalInputDate(e.target.value) : null;
+                  setTempEnd(parsed);
+                  if (parsed) setViewDate(parsed);
                 }}
                 className="px-2 py-1 bg-white border border-slate-300 rounded-lg text-xs font-mono font-medium focus:ring-1 focus:ring-[#0D4F4F] focus:outline-none"
               />
