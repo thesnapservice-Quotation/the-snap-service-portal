@@ -137,6 +137,26 @@ export default function StudioAnalyticsPage() {
     return clientName.includes(term) || quoteNum.includes(term) || eventDates.includes(term);
   });
 
+  // Grand totals for the Event-by-Event Financial Breakdown table footer
+  const filteredTableTotals = filteredQuotationsList.reduce(
+    (acc, q) => {
+      const evTotal = getEventTotal(q);
+      const evExp = getEventExpenses(q);
+      const evReceived = getReceivedAmount(q);
+      const evPending = Math.max(0, evTotal - evReceived);
+      const txCount = q.payment?.transactions?.length || (q.payment?.advanceReceived ? 1 : 0);
+      return {
+        packageTotal: acc.packageTotal + evTotal,
+        receivedTotal: acc.receivedTotal + evReceived,
+        expensesTotal: acc.expensesTotal + evExp,
+        profitTotal: acc.profitTotal + (evTotal - evExp),
+        pendingTotal: acc.pendingTotal + evPending,
+        receiptCount: acc.receiptCount + txCount,
+      };
+    },
+    { packageTotal: 0, receivedTotal: 0, expensesTotal: 0, profitTotal: 0, pendingTotal: 0, receiptCount: 0 }
+  );
+
   // Date Range filter helper for Studio Expenses & Team Advances (YYYY-MM-DD safe comparison)
   const isExpenseInDateRange = (exp: any): boolean => {
     if (!dateRange.startDate && !dateRange.endDate) return true;
@@ -593,6 +613,44 @@ export default function StudioAnalyticsPage() {
                 })
               )}
             </tbody>
+            {!isSyncing && filteredQuotationsList.length > 0 && (
+              <tfoot>
+                <tr className="bg-[#FAF9F6] border-t-2 border-[#0D4F4F]/30 font-bold text-xs">
+                  <td className="py-3 px-2.5 text-[#0D4F4F]">
+                    <div className="font-serif font-extrabold uppercase tracking-wider text-[11px]">
+                      Total
+                    </div>
+                    <div className="text-[10px] text-slate-500 font-medium">
+                      {filteredQuotationsList.length} booking{filteredQuotationsList.length === 1 ? '' : 's'}
+                    </div>
+                  </td>
+                  <td className="py-3 px-2.5 text-[10px] text-slate-500 font-semibold uppercase tracking-wider">
+                    All Displayed
+                  </td>
+                  <td className="py-3 px-2.5 text-right font-mono font-extrabold text-slate-900">
+                    {formatCurrency(filteredTableTotals.packageTotal)}
+                  </td>
+                  <td className="py-3 px-2.5 text-right">
+                    <div className="font-mono font-extrabold text-emerald-800">
+                      {formatCurrency(filteredTableTotals.receivedTotal)}
+                    </div>
+                    <span className="text-[9px] text-slate-500 font-normal">
+                      {filteredTableTotals.receiptCount} receipt{filteredTableTotals.receiptCount === 1 ? '' : 's'}
+                    </span>
+                  </td>
+                  <td className="py-3 px-2.5 text-right font-mono font-extrabold text-red-700">
+                    {isProfitUnlocked ? formatCurrency(filteredTableTotals.expensesTotal) : '••••••'}
+                  </td>
+                  <td className="py-3 px-2.5 text-right font-mono font-extrabold text-emerald-700">
+                    {isProfitUnlocked ? formatCurrency(filteredTableTotals.profitTotal) : '••••••'}
+                  </td>
+                  <td className="py-3 px-2.5 text-right font-mono font-extrabold text-amber-800">
+                    {formatCurrency(filteredTableTotals.pendingTotal)}
+                  </td>
+                  <td className="py-3 px-2.5 text-center text-slate-400">—</td>
+                </tr>
+              </tfoot>
+            )}
           </table>
         </div>
       </div>
