@@ -420,34 +420,24 @@ const expensesCacheMap = new Map<string, { etag: string | null; data: StudioExpe
 
 export async function apiFetchExpenses(workspaceId?: string): Promise<StudioExpense[] | null> {
   const cacheKey = workspaceId || '__all__';
-  const entry = expensesCacheMap.get(cacheKey);
   try {
     const timestamp = Date.now();
     const url = workspaceId
       ? `/api/expenses?workspaceId=${encodeURIComponent(workspaceId)}&_t=${timestamp}`
       : `/api/expenses?_t=${timestamp}`;
 
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-    };
-    if (entry?.etag) {
-      headers['If-None-Match'] = entry.etag;
-    }
-
     const res = await clientFetchWithTimeout(url, {
-      cache: 'no-cache',
-      headers,
+      cache: 'no-store',
+      headers: {
+        'Content-Type': 'application/json',
+        'Cache-Control': 'no-cache',
+      },
     });
 
-    if (res.status === 304 && entry) {
-      return entry.data;
-    }
-
     if (res.ok) {
-      const etag = res.headers.get('ETag');
       const data = await res.json();
       if (data && Array.isArray(data.expenses)) {
-        expensesCacheMap.set(cacheKey, { etag, data: data.expenses });
+        expensesCacheMap.set(cacheKey, { etag: null, data: data.expenses });
         return data.expenses as StudioExpense[];
       }
     }
@@ -457,7 +447,7 @@ export async function apiFetchExpenses(workspaceId?: string): Promise<StudioExpe
   return null;
 }
 
-export async function apiSaveExpenseWithStatus(expense: StudioExpense): Promise<{ expense: StudioExpense; synced: boolean }> {
+export async function apiSaveExpenseWithStatus(expense: StudioExpense): Promise<{ expense: StudioExpense; synced: boolean; expenses: StudioExpense[] | null }> {
   try {
     const res = await clientFetchWithTimeout('/api/expenses', {
       method: 'POST',
@@ -470,15 +460,16 @@ export async function apiSaveExpenseWithStatus(expense: StudioExpense): Promise<
     if (res.ok) {
       expensesCacheMap.clear();
       const data = await res.json();
+      const list = data && Array.isArray(data.expenses) ? (data.expenses as StudioExpense[]) : null;
       if (data && data.expense) {
-        return { expense: data.expense as StudioExpense, synced: true };
+        return { expense: data.expense as StudioExpense, synced: true, expenses: list };
       }
-      return { expense, synced: true };
+      return { expense, synced: true, expenses: list };
     }
   } catch (e) {
     console.error('API Save Expense Error:', e);
   }
-  return { expense, synced: false };
+  return { expense, synced: false, expenses: null };
 }
 
 export async function apiSaveExpense(expense: StudioExpense): Promise<StudioExpense> {
@@ -492,21 +483,30 @@ export function clearApiClientCaches(): void {
   expensesCacheMap.clear();
 }
 
-export async function apiDeleteExpense(id: string, workspaceId?: string): Promise<boolean> {
+export async function apiDeleteExpenseWithStatus(id: string, workspaceId?: string): Promise<{ synced: boolean; expenses: StudioExpense[] | null }> {
   try {
+    expensesCacheMap.clear();
     const url = workspaceId
-      ? `/api/expenses?id=${encodeURIComponent(id)}&workspaceId=${encodeURIComponent(workspaceId)}`
-      : `/api/expenses?id=${encodeURIComponent(id)}`;
+      ? `/api/expenses?id=${encodeURIComponent(id)}&workspaceId=${encodeURIComponent(workspaceId)}&_t=${Date.now()}`
+      : `/api/expenses?id=${encodeURIComponent(id)}&_t=${Date.now()}`;
     const res = await clientFetchWithTimeout(url, {
       method: 'DELETE',
+      cache: 'no-store',
       headers: { 'Cache-Control': 'no-cache' },
     });
     if (res.ok) {
       expensesCacheMap.clear();
+      const data = await res.json().catch(() => null);
+      const list = data && Array.isArray(data.expenses) ? (data.expenses as StudioExpense[]) : null;
+      return { synced: true, expenses: list };
     }
-    return res.ok;
   } catch (e) {
     console.error('API Delete Expense Error:', e);
-    return false;
   }
+  return { synced: false, expenses: null };
+}
+
+export async function apiDeleteExpense(id: string, workspaceId?: string): Promise<boolean> {
+  const res = await apiDeleteExpenseWithStatus(id, workspaceId);
+  return res.synced;
 }

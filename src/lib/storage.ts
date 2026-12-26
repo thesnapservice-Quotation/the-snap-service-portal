@@ -13,6 +13,7 @@ const STORAGE_KEYS = {
   CURRENT_USER: 'snap_service_current_user',
   TASKS: 'snap_service_tasks_v1',
   EXPENSES: 'snap_service_expenses_v1',
+  DELETED_EXPENSE_IDS: 'snap_service_deleted_expense_ids',
   CLIENT_REVIEWS: 'snap_service_client_reviews_v1',
 };
 
@@ -746,22 +747,56 @@ export const storage = {
   },
 
   // Studio Expenses & Team Advances LocalStorage Engine
+  getDeletedExpenseIds: (): Set<string> => {
+    if (typeof window === 'undefined') return new Set();
+    try {
+      const data = localStorage.getItem(STORAGE_KEYS.DELETED_EXPENSE_IDS);
+      if (!data) return new Set();
+      const arr = JSON.parse(data);
+      return new Set(Array.isArray(arr) ? arr.map((s: string) => String(s).trim().toLowerCase()) : []);
+    } catch {
+      return new Set();
+    }
+  },
+
+  addDeletedExpenseId: (id: string): void => {
+    if (typeof window === 'undefined' || !id) return;
+    try {
+      const set = storage.getDeletedExpenseIds();
+      set.add(id.trim().toLowerCase());
+      localStorage.setItem(STORAGE_KEYS.DELETED_EXPENSE_IDS, JSON.stringify(Array.from(set)));
+    } catch {}
+  },
+
+  removeDeletedExpenseId: (id: string): void => {
+    if (typeof window === 'undefined' || !id) return;
+    try {
+      const set = storage.getDeletedExpenseIds();
+      set.delete(id.trim().toLowerCase());
+      localStorage.setItem(STORAGE_KEYS.DELETED_EXPENSE_IDS, JSON.stringify(Array.from(set)));
+    } catch {}
+  },
+
   getExpenses: (): StudioExpense[] => {
     if (typeof window === 'undefined') return [];
     try {
       const data = localStorage.getItem(STORAGE_KEYS.EXPENSES);
       if (!data) return [];
       const parsed = JSON.parse(data);
-      return Array.isArray(parsed) ? parsed : [];
+      if (!Array.isArray(parsed)) return [];
+      const deleted = storage.getDeletedExpenseIds();
+      if (deleted.size === 0) return parsed;
+      return parsed.filter((e: StudioExpense) => !e.id || !deleted.has(e.id.trim().toLowerCase()));
     } catch (e) {
       console.error('Error reading expenses from localStorage', e);
       return [];
     }
   },
 
-  saveExpense: (expense: StudioExpense): StudioExpense => {
+  saveExpense: (expense: StudioExpense, silent = false): StudioExpense => {
     if (typeof window === 'undefined') return expense;
     try {
+      if (expense.id) storage.removeDeletedExpenseId(expense.id);
       const expenses = storage.getExpenses();
       const idx = expenses.findIndex((e) => e.id === expense.id);
       let updated: StudioExpense[];
@@ -772,7 +807,9 @@ export const storage = {
         updated = [expense, ...expenses];
       }
       localStorage.setItem(STORAGE_KEYS.EXPENSES, JSON.stringify(updated));
-      window.dispatchEvent(new Event('snap_expenses_updated'));
+      if (!silent) {
+        window.dispatchEvent(new Event('snap_expenses_updated'));
+      }
       return expense;
     } catch (e) {
       console.error('Error saving expense to localStorage', e);
@@ -780,13 +817,16 @@ export const storage = {
     }
   },
 
-  deleteExpense: (id: string): boolean => {
+  deleteExpense: (id: string, silent = false): boolean => {
     if (typeof window === 'undefined') return false;
     try {
+      storage.addDeletedExpenseId(id);
       const expenses = storage.getExpenses();
       const filtered = expenses.filter((e) => e.id !== id);
       localStorage.setItem(STORAGE_KEYS.EXPENSES, JSON.stringify(filtered));
-      window.dispatchEvent(new Event('snap_expenses_updated'));
+      if (!silent) {
+        window.dispatchEvent(new Event('snap_expenses_updated'));
+      }
       return true;
     } catch (e) {
       console.error('Error deleting expense from localStorage', e);
@@ -804,17 +844,23 @@ export const storage = {
     }
   },
 
-  setWorkspaceExpenses: (workspaceId: string, expenses: StudioExpense[]) => {
+  setWorkspaceExpenses: (workspaceId: string, expenses: StudioExpense[], silent = true) => {
     if (typeof window === 'undefined') return;
     try {
       const targetWs = storage.resolveWorkspaceKey(workspaceId);
+      const deleted = storage.getDeletedExpenseIds();
+      const cleanWsExpenses = (expenses || []).filter(
+        (e) => !e.id || !deleted.has(e.id.trim().toLowerCase())
+      );
       const existingAll = storage.getExpenses();
       const otherExpenses = existingAll.filter((e) => {
         const eWs = e.workspaceId ? storage.resolveWorkspaceKey(e.workspaceId) : 'ws_user-super-admin';
         return eWs !== targetWs;
       });
-      localStorage.setItem(STORAGE_KEYS.EXPENSES, JSON.stringify([...expenses, ...otherExpenses]));
-      window.dispatchEvent(new Event('snap_expenses_updated'));
+      localStorage.setItem(STORAGE_KEYS.EXPENSES, JSON.stringify([...cleanWsExpenses, ...otherExpenses]));
+      if (!silent) {
+        window.dispatchEvent(new Event('snap_expenses_updated'));
+      }
     } catch (e) {
       console.error('Error writing workspace expenses to localStorage', e);
     }

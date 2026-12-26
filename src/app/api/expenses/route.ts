@@ -2,7 +2,6 @@ import { NextResponse } from 'next/server';
 import { getExpensesFromDb, saveExpenseToDb, deleteExpenseFromDb, DatabaseUnavailableError } from '@/lib/server-db';
 import { StudioExpense } from '@/lib/types';
 import { generateSecureId } from '@/lib/crypto';
-import { handleConditionalGet } from '@/lib/http-cache';
 
 export const dynamic = 'force-dynamic';
 export const revalidate = 0;
@@ -11,8 +10,18 @@ export async function GET(request: Request) {
   try {
     const url = new URL(request.url);
     const workspaceId = url.searchParams.get('workspaceId') || undefined;
-    const expenses = await getExpensesFromDb(workspaceId);
-    return handleConditionalGet(request, { success: true, expenses });
+    // Always read fresh from Supabase so multi-isolate Cloudflare Workers never serve deleted items
+    const expenses = await getExpensesFromDb(workspaceId, true);
+    return NextResponse.json(
+      { success: true, expenses },
+      {
+        headers: {
+          'Cache-Control': 'no-store, no-cache, must-revalidate, proxy-revalidate',
+          'Pragma': 'no-cache',
+          'Expires': '0',
+        },
+      }
+    );
   } catch (error) {
     console.error('API GET /api/expenses error:', error);
     const status = error instanceof DatabaseUnavailableError ? 503 : 500;

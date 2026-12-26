@@ -1643,14 +1643,14 @@ export async function setHourlyDigestTracker(hourKey: string): Promise<void> {
 // Studio Expenses & Team Advances Central Persistence
 // ----------------------------------------------------
 
-export async function getExpensesFromDb(workspaceId?: string): Promise<StudioExpense[]> {
+export async function getExpensesFromDb(workspaceId?: string, bypassCache = false): Promise<StudioExpense[]> {
   const ws = workspaceId || 'ws_user-super-admin';
   const recordId = ws === 'ws_user-super-admin' ? 'sys_studio_expenses' : `sys_studio_expenses_${ws}`;
   const now = Date.now();
 
-  // 1. High-Performance Egress Shield: Return in-memory cache if fresh
+  // Only read in-memory cache when explicitly allowed (Cloudflare edge isolates do not share memory)
   const cachedEntry = expensesCacheMap.get(recordId);
-  if (cachedEntry && (now - cachedEntry.timestamp < EXPENSES_TTL_MS)) {
+  if (!bypassCache && cachedEntry && (now - cachedEntry.timestamp < EXPENSES_TTL_MS)) {
     return cachedEntry.data;
   }
 
@@ -1715,7 +1715,8 @@ export async function getExpensesFromDb(workspaceId?: string): Promise<StudioExp
 export async function saveExpenseToDb(expense: StudioExpense): Promise<StudioExpense[]> {
   const ws = expense.workspaceId || 'ws_user-super-admin';
   const recordId = ws === 'ws_user-super-admin' ? 'sys_studio_expenses' : `sys_studio_expenses_${ws}`;
-  const current = await getExpensesFromDb(ws);
+  // Always read authoritative fresh state from Supabase before mutating
+  const current = await getExpensesFromDb(ws, true);
 
   const idx = current.findIndex((e) => e.id === expense.id);
   let updatedList: StudioExpense[];
@@ -1748,13 +1749,15 @@ export async function saveExpenseToDb(expense: StudioExpense): Promise<StudioExp
     throw new DatabaseUnavailableError('Failed to save expense to Supabase');
   }
 
+  expensesCacheMap.set(recordId, { data: updatedList, timestamp: Date.now() });
   return updatedList;
 }
 
 export async function deleteExpenseFromDb(expenseId: string, workspaceId?: string): Promise<StudioExpense[]> {
   const ws = workspaceId || 'ws_user-super-admin';
   const recordId = ws === 'ws_user-super-admin' ? 'sys_studio_expenses' : `sys_studio_expenses_${ws}`;
-  const current = await getExpensesFromDb(ws);
+  // Always read authoritative fresh state from Supabase before deleting
+  const current = await getExpensesFromDb(ws, true);
 
   const updatedList = current.filter((e) => e.id !== expenseId);
   invalidateExpensesCache();
@@ -1779,6 +1782,7 @@ export async function deleteExpenseFromDb(expenseId: string, workspaceId?: strin
     throw new DatabaseUnavailableError('Failed to delete expense in Supabase');
   }
 
+  expensesCacheMap.set(recordId, { data: updatedList, timestamp: Date.now() });
   return updatedList;
 }
 

@@ -3,7 +3,7 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { StudioExpense, ExpenseCategory } from '@/lib/types';
 import { storage } from '@/lib/storage';
-import { apiFetchExpenses, apiSaveExpenseWithStatus, apiDeleteExpense, clearApiClientCaches } from '@/lib/api-client';
+import { apiFetchExpenses, apiSaveExpenseWithStatus, apiDeleteExpenseWithStatus, clearApiClientCaches } from '@/lib/api-client';
 import { useAuth } from './use-auth';
 import { generateSecureId } from '@/lib/crypto';
 
@@ -28,28 +28,58 @@ export function useExpenses() {
   const [loading, setLoading] = useState(true);
   const [syncWarning, setSyncWarning] = useState('');
   const isInitialMount = useRef(true);
+  const mutatingCountRef = useRef(0);
+  const refreshSeqRef = useRef(0);
+  const mutationQueueRef = useRef<Promise<unknown>>(Promise.resolve());
 
-  // Load from cloud as authoritative; fallback to local storage only if offline/error
+  // Enqueue expense mutations strictly in sequence so rapid delete/save clicks never race
+  const enqueueMutation = useCallback(<T,>(fn: () => Promise<T>): Promise<T> => {
+    mutatingCountRef.current += 1;
+    const next = mutationQueueRef.current.then(fn, fn);
+    mutationQueueRef.current = next.then(
+      () => undefined,
+      () => undefined
+    );
+    return next.finally(() => {
+      mutatingCountRef.current = Math.max(0, mutatingCountRef.current - 1);
+    });
+  }, []);
+
+  // Load from cloud as authoritative; skip during active mutations so optimistic UI never flickers
   const refreshExpenses = useCallback(async (isSilent = false) => {
+    if (mutatingCountRef.current > 0) return;
+
+    const reqSeq = ++refreshSeqRef.current;
     if (!isSilent && isInitialMount.current) {
       setLoading(true);
     }
     try {
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
-        setExpenses(getWorkspaceLocalExpenses(activeWorkspace));
+        if (mutatingCountRef.current === 0 && reqSeq === refreshSeqRef.current) {
+          setExpenses(getWorkspaceLocalExpenses(activeWorkspace));
+        }
         return;
       }
 
       const cloud = await apiFetchExpenses(activeWorkspace);
+      // Abort if a mutation started or a newer refresh superseded this fetch
+      if (mutatingCountRef.current > 0 || reqSeq !== refreshSeqRef.current) return;
+
       if (Array.isArray(cloud)) {
-        storage.setWorkspaceExpenses(activeWorkspace, cloud);
-        setExpenses(cloud);
+        const deletedIds = storage.getDeletedExpenseIds();
+        const filteredCloud = deletedIds.size > 0
+          ? cloud.filter((e) => !e.id || !deletedIds.has(e.id.trim().toLowerCase()))
+          : cloud;
+        storage.setWorkspaceExpenses(activeWorkspace, filteredCloud, true);
+        setExpenses(filteredCloud);
       } else {
         setExpenses(getWorkspaceLocalExpenses(activeWorkspace));
       }
     } catch (e) {
       console.error('Error refreshing expenses:', e);
-      setExpenses(getWorkspaceLocalExpenses(activeWorkspace));
+      if (mutatingCountRef.current === 0 && reqSeq === refreshSeqRef.current) {
+        setExpenses(getWorkspaceLocalExpenses(activeWorkspace));
+      }
     } finally {
       isInitialMount.current = false;
       setLoading(false);
@@ -60,6 +90,13 @@ export function useExpenses() {
     refreshExpenses(false);
 
     const handleLocalUpdate = () => {
+      if (mutatingCountRef.current > 0) return;
+      refreshExpenses(true);
+    };
+
+    const handleStorageEvent = (e: StorageEvent) => {
+      if (e.key && e.key !== 'snap_service_expenses_v1' && e.key !== 'snap_service_current_user') return;
+      if (mutatingCountRef.current > 0) return;
       refreshExpenses(true);
     };
 
@@ -69,20 +106,20 @@ export function useExpenses() {
     };
 
     const handleVisibilityChange = () => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible' && mutatingCountRef.current === 0) {
         refreshExpenses(true);
       }
     };
 
     window.addEventListener('snap_expenses_updated', handleLocalUpdate);
-    window.addEventListener('storage', handleLocalUpdate);
+    window.addEventListener('storage', handleStorageEvent);
     window.addEventListener('snap_user_switched', handleUserSwitch);
     window.addEventListener('focus', handleLocalUpdate);
     document.addEventListener('visibilitychange', handleVisibilityChange);
 
     return () => {
       window.removeEventListener('snap_expenses_updated', handleLocalUpdate);
-      window.removeEventListener('storage', handleLocalUpdate);
+      window.removeEventListener('storage', handleStorageEvent);
       window.removeEventListener('snap_user_switched', handleUserSwitch);
       window.removeEventListener('focus', handleLocalUpdate);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
@@ -100,21 +137,31 @@ export function useExpenses() {
         updatedAt: new Date().toISOString(),
       };
 
-      // 1. Optimistic Local Save
-      storage.saveExpense(newExpense);
+      // 1. Optimistic Local Save (silent so hook does not trigger premature GET)
+      storage.saveExpense(newExpense, true);
       setExpenses((prev) => [newExpense, ...prev.filter((e) => e.id !== newExpense.id)]);
 
-      // 2. Cloud Save
-      const { synced } = await apiSaveExpenseWithStatus(newExpense);
-      if (synced) {
-        setSyncWarning('');
-      } else {
-        setSyncWarning('Saved on this device only — cloud database sync failed. Check your connection and refresh/resave.');
-      }
+      // 2. Serialized Cloud Save
+      await enqueueMutation(async () => {
+        const { synced, expenses: cloudList } = await apiSaveExpenseWithStatus(newExpense);
+        if (synced) {
+          setSyncWarning('');
+          if (cloudList && mutatingCountRef.current <= 1) {
+            const deletedIds = storage.getDeletedExpenseIds();
+            const clean = deletedIds.size > 0
+              ? cloudList.filter((e) => !e.id || !deletedIds.has(e.id.trim().toLowerCase()))
+              : cloudList;
+            storage.setWorkspaceExpenses(activeWorkspace, clean, true);
+            setExpenses(clean);
+          }
+        } else {
+          setSyncWarning('Saved on this device only — cloud database sync failed. Check your connection and refresh/resave.');
+        }
+      });
 
       return newExpense;
     },
-    [activeWorkspace]
+    [activeWorkspace, enqueueMutation]
   );
 
   // Update existing expense
@@ -126,39 +173,61 @@ export function useExpenses() {
         updatedAt: new Date().toISOString(),
       };
 
-      storage.saveExpense(updated);
+      storage.saveExpense(updated, true);
       setExpenses((prev) =>
         prev.map((e) => (e.id === updated.id ? updated : e))
       );
 
-      const { synced } = await apiSaveExpenseWithStatus(updated);
-      if (synced) {
-        setSyncWarning('');
-      } else {
-        setSyncWarning('Updated on this device only — cloud database sync failed.');
-      }
+      await enqueueMutation(async () => {
+        const { synced, expenses: cloudList } = await apiSaveExpenseWithStatus(updated);
+        if (synced) {
+          setSyncWarning('');
+          if (cloudList && mutatingCountRef.current <= 1) {
+            const deletedIds = storage.getDeletedExpenseIds();
+            const clean = deletedIds.size > 0
+              ? cloudList.filter((e) => !e.id || !deletedIds.has(e.id.trim().toLowerCase()))
+              : cloudList;
+            storage.setWorkspaceExpenses(activeWorkspace, clean, true);
+            setExpenses(clean);
+          }
+        } else {
+          setSyncWarning('Updated on this device only — cloud database sync failed.');
+        }
+      });
 
       return updated;
     },
-    [activeWorkspace]
+    [activeWorkspace, enqueueMutation]
   );
 
-  // Delete expense
+  // Delete expense (tombstoned + serialized so clicking delete never flickers back)
   const deleteExpense = useCallback(
     async (id: string) => {
-      storage.deleteExpense(id);
+      storage.deleteExpense(id, true);
       setExpenses((prev) => prev.filter((e) => e.id !== id));
 
-      const synced = await apiDeleteExpense(id, activeWorkspace);
-      if (synced) {
-        setSyncWarning('');
-      } else {
-        setSyncWarning('Deleted locally only — cloud delete failed. Please check connection.');
-      }
+      const synced = await enqueueMutation(async () => {
+        const res = await apiDeleteExpenseWithStatus(id, activeWorkspace);
+        if (res.synced) {
+          setSyncWarning('');
+          // Authoritatively clear tombstone once cloud confirmed deletion and apply remaining list if queue drained
+          if (res.expenses && mutatingCountRef.current <= 1) {
+            const deletedIds = storage.getDeletedExpenseIds();
+            const clean = res.expenses.filter(
+              (e) => e.id !== id && (!e.id || !deletedIds.has(e.id.trim().toLowerCase()))
+            );
+            storage.setWorkspaceExpenses(activeWorkspace, clean, true);
+            setExpenses(clean);
+          }
+        } else {
+          setSyncWarning('Deleted locally only — cloud delete failed. Please check connection.');
+        }
+        return res.synced;
+      });
 
       return synced;
     },
-    [activeWorkspace]
+    [activeWorkspace, enqueueMutation]
   );
 
   // Computed Summaries
