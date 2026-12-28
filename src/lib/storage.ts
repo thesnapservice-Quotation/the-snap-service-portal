@@ -17,6 +17,93 @@ const STORAGE_KEYS = {
   CLIENT_REVIEWS: 'snap_service_client_reviews_v1',
 };
 
+// Cutoff after which local MacBook changes (Dec 23-28 on kwrliixcdmjyuurjucrc) must be preserved & uploaded to zlgbdvanylvooadkfipx
+export const MIGRATION_RECOVERY_CUTOFF_MS = Date.parse('2026-12-23T00:00:00.000Z');
+export const PRE_MIGRATION_BACKUP_TAG = 'zlgbdvanylvooadkfipx_20261228';
+
+export interface TimestampedRecord {
+  id: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export function getRecordTimestampMs(item?: TimestampedRecord | null): number {
+  if (!item) return 0;
+  const upd = item.updatedAt ? Date.parse(item.updatedAt) : NaN;
+  const cre = item.createdAt ? Date.parse(item.createdAt) : NaN;
+  return Math.max(isNaN(upd) ? 0 : upd, isNaN(cre) ? 0 : cre);
+}
+
+export function buildRecoverySyncToken(item: TimestampedRecord): string {
+  return `${item.id}:${item.updatedAt || item.createdAt || ''}`;
+}
+
+/**
+ * Merges authoritative cloud items with browser-cached items while safeguarding
+ * any records created or edited after the Dec 23 cutoff so migrating back to
+ * zlgbdvanylvooadkfipx never drops local work and schedules a one-time cloud upload.
+ */
+export function reconcilePostMigrationItems<T extends TimestampedRecord>({
+  cloudItems,
+  localItems,
+  deletedIds,
+  cutoffMs = MIGRATION_RECOVERY_CUTOFF_MS,
+  syncedKeys = new Set<string>(),
+}: {
+  cloudItems: T[];
+  localItems: T[];
+  deletedIds?: Set<string>;
+  cutoffMs?: number;
+  syncedKeys?: Set<string>;
+}): { merged: T[]; toRecover: T[] } {
+  const deleted = deletedIds || new Set<string>();
+  const localMap = new Map<string, T>();
+  for (const item of localItems) {
+    if (!item?.id) continue;
+    const key = item.id.trim().toLowerCase();
+    const prev = localMap.get(key);
+    if (!prev || getRecordTimestampMs(item) > getRecordTimestampMs(prev)) {
+      localMap.set(key, item);
+    }
+  }
+
+  const seenCloudIds = new Set<string>();
+  const merged: T[] = [];
+  const toRecover: T[] = [];
+
+  for (const cloudItem of cloudItems) {
+    if (!cloudItem?.id) continue;
+    const key = cloudItem.id.trim().toLowerCase();
+    if (deleted.has(key)) continue;
+    seenCloudIds.add(key);
+
+    const localItem = localMap.get(key);
+    const localTime = getRecordTimestampMs(localItem);
+    const cloudTime = getRecordTimestampMs(cloudItem);
+    if (localItem && localTime > cloudTime) {
+      merged.push(localItem);
+      if (localTime >= cutoffMs && !syncedKeys.has(buildRecoverySyncToken(localItem))) {
+        toRecover.push(localItem);
+      }
+    } else {
+      merged.push(cloudItem);
+    }
+  }
+
+  for (const [key, localItem] of localMap.entries()) {
+    if (seenCloudIds.has(key) || deleted.has(key)) continue;
+    const localTime = getRecordTimestampMs(localItem);
+    if (localTime >= cutoffMs) {
+      merged.push(localItem);
+      if (!syncedKeys.has(buildRecoverySyncToken(localItem))) {
+        toRecover.push(localItem);
+      }
+    }
+  }
+
+  return { merged, toRecover };
+}
+
 // Seed Users: Super Admin (Owner)
 export const SEED_USERS: UserAccount[] = [
   {
@@ -134,7 +221,7 @@ export const storage = {
     );
   },
 
-  saveQuotationLocally: (quotation: Quotation): Quotation => {
+  saveQuotationLocally: (quotation: Quotation, silent = false): Quotation => {
     if (typeof window === 'undefined' || !quotation) return quotation;
     try {
       if (quotation.id) storage.removeDeletedId(quotation.id);
@@ -149,7 +236,7 @@ export const storage = {
         updated = [quotation, ...all];
       }
       storage.setAllQuotations(updated);
-      if (typeof window !== 'undefined') {
+      if (!silent && typeof window !== 'undefined') {
         window.dispatchEvent(new Event('snap_quotation_updated'));
       }
     } catch (e) {
@@ -890,5 +977,48 @@ export const storage = {
     } catch (e) {
       console.error('Error saving client reviews to localStorage', e);
     }
+  },
+
+  ensurePreMigrationBackup: (tag: string = PRE_MIGRATION_BACKUP_TAG): void => {
+    if (typeof window === 'undefined') return;
+    const backupKey = `snap_pre_migration_backup_${tag}`;
+    try {
+      if (localStorage.getItem(backupKey)) return;
+      const quotationsRaw = localStorage.getItem(STORAGE_KEYS.QUOTATIONS);
+      const expensesRaw = localStorage.getItem(STORAGE_KEYS.EXPENSES);
+      const tasksRaw = localStorage.getItem(STORAGE_KEYS.TASKS);
+      if (!quotationsRaw && !expensesRaw && !tasksRaw) return;
+      const snapshot = {
+        createdAt: new Date().toISOString(),
+        quotations: quotationsRaw ? JSON.parse(quotationsRaw) : [],
+        deletedIds: JSON.parse(localStorage.getItem(STORAGE_KEYS.DELETED_IDS) || '[]'),
+        expenses: expensesRaw ? JSON.parse(expensesRaw) : [],
+        deletedExpenseIds: JSON.parse(localStorage.getItem(STORAGE_KEYS.DELETED_EXPENSE_IDS) || '[]'),
+        tasks: tasksRaw ? JSON.parse(tasksRaw) : [],
+      };
+      localStorage.setItem(backupKey, JSON.stringify(snapshot));
+    } catch {
+      // Ignore quota errors if localStorage is already nearly full
+    }
+  },
+
+  getRecoveredSyncKeys: (namespace: string): Set<string> => {
+    if (typeof window === 'undefined') return new Set();
+    try {
+      const raw = localStorage.getItem(`snap_recovery_synced_${namespace}`);
+      const arr = raw ? JSON.parse(raw) : [];
+      return new Set(Array.isArray(arr) ? arr.map(String) : []);
+    } catch {
+      return new Set();
+    }
+  },
+
+  markRecoveredSyncKey: (namespace: string, token: string): void => {
+    if (typeof window === 'undefined' || !token) return;
+    try {
+      const set = storage.getRecoveredSyncKeys(namespace);
+      set.add(token);
+      localStorage.setItem(`snap_recovery_synced_${namespace}`, JSON.stringify(Array.from(set)));
+    } catch {}
   },
 };

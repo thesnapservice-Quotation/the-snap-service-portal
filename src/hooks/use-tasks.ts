@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { TaskItem, TaskCategory, TaskPriority, TaskHistoryEntry } from '@/lib/types';
-import { storage } from '@/lib/storage';
+import { storage, reconcilePostMigrationItems, buildRecoverySyncToken } from '@/lib/storage';
 import { generateSecureId } from '@/lib/crypto';
 import { apiFetchTasks, apiSaveTask, apiDeleteTask } from '@/lib/api-client';
 import { useAuth } from './use-auth';
@@ -100,9 +100,26 @@ export function useTasks() {
       }
       const cloudTasks = await apiFetchTasks(targetWs);
       if (Array.isArray(cloudTasks)) {
-        storage.setWorkspaceTasks(targetWs, cloudTasks);
-        const filtered = cloudTasks.filter(isTaskAccessible);
+        storage.ensurePreMigrationBackup();
+        const localTasks = storage.getTasks().filter(isTaskAccessible);
+        const syncedKeys = storage.getRecoveredSyncKeys('zlgbd_tasks');
+        const { merged, toRecover } = reconcilePostMigrationItems({
+          cloudItems: cloudTasks,
+          localItems: localTasks,
+          syncedKeys,
+        });
+        storage.setWorkspaceTasks(targetWs, merged);
+        const filtered = merged.filter(isTaskAccessible);
         setTasks(filtered);
+        if (toRecover.length > 0) {
+          (async () => {
+            for (const task of toRecover) {
+              const tokenBefore = buildRecoverySyncToken(task);
+              await apiSaveTask(task);
+              storage.markRecoveredSyncKey('zlgbd_tasks', tokenBefore);
+            }
+          })();
+        }
       } else {
         const local = storage.getTasks();
         setTasks(local.filter(isTaskAccessible));

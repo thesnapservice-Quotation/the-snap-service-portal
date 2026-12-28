@@ -6,8 +6,10 @@ if (typeof window !== 'undefined') {
   throw new Error('Security Violation: Supabase server client cannot be loaded in a browser/client environment.');
 }
 
-const DEFAULT_SUPABASE_URL = 'https://kwrliixcdmjyuurjucrc.supabase.co';
-const DEFAULT_SUPABASE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6Imt3cmxpaXhjZG1qeXV1cmp1Y3JjIiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImlhdCI6MTc5MTkxMzM3NiwiZXhwIjoyMTA3NDg5Mzc2fQ.VNoM0lFKOjsAoITMI40B7XSKc3tVDxX4MO_k7dln5jI';
+const DEFAULT_SUPABASE_URL = 'https://zlgbdvanylvooadkfipx.supabase.co';
+const DEFAULT_SUPABASE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InpsZ2JkdmFueWx2b29hZGtmaXB4Iiwicm9sZSI6InNlcnZpY2Vfcm9sZSIsImlhdCI6MTc5Mjc1MDY4OSwiZXhwIjoyMTA4MzI2Njg5fQ.AWS1wWwpfeU72l0hzrsPAROx78tqlKiIk5aLqq6ZlG4';
+// Retired project refs whose egress quota is exhausted; override stale runtime env vars cleanly
+const RETIRED_SUPABASE_REFS = new Set(['kwrliixcdmjyuurjucrc']);
 
 function decodeJwtRef(token: string): string | null {
   try {
@@ -27,8 +29,12 @@ function decodeJwtRef(token: string): string | null {
 }
 
 const rawUrl = (process.env.NEXT_PUBLIC_SUPABASE_URL || process.env.SUPABASE_URL || '').trim();
-export const SUPABASE_URL = (rawUrl && !rawUrl.startsWith('eyJ') && rawUrl.includes('supabase.co'))
+const parsedEnvUrl = (rawUrl && !rawUrl.startsWith('eyJ') && rawUrl.includes('supabase.co'))
   ? (rawUrl.startsWith('http') ? rawUrl : `https://${rawUrl}`).replace(/\/$/, '')
+  : '';
+const envUrlRef = parsedEnvUrl ? parsedEnvUrl.replace(/^https?:\/\//, '').split('.')[0].toLowerCase() : '';
+export const SUPABASE_URL = (parsedEnvUrl && !RETIRED_SUPABASE_REFS.has(envUrlRef))
+  ? parsedEnvUrl
   : DEFAULT_SUPABASE_URL;
 
 const targetProjectRef = SUPABASE_URL.replace(/^https?:\/\//, '').split('.')[0];

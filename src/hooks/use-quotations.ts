@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { Quotation, QuotationStatus } from '@/lib/types';
-import { storage } from '@/lib/storage';
+import { storage, reconcilePostMigrationItems, buildRecoverySyncToken } from '@/lib/storage';
 import { generateSecureId } from '@/lib/crypto';
 import { apiFetchQuotations, apiSaveQuotationWithStatus, apiDeleteQuotation, clearApiClientCaches } from '@/lib/api-client';
 import { syncQuotationToGoogleDrive } from '@/lib/google-drive-sync';
@@ -28,6 +28,7 @@ export function useQuotations() {
   const isInitialMount = useRef(true);
   const isSavingRef = useRef(false);
   const lastFetchAtRef = useRef(0);
+  const isRecoveringRef = useRef(false);
   const [loading, setLoading] = useState(true);
   const [allQuotations, setAllQuotations] = useState<Quotation[]>(() => {
     if (typeof window === 'undefined') return [];
@@ -93,25 +94,45 @@ export function useQuotations() {
           return q;
         });
 
-        // Set DB as authoritative, but protect against race conditions:
-        // Never overwrite a local quotation that was updated more recently!
-        setAllQuotations((prev) => {
-          const prevMap = new Map(prev.map((p) => [p.id.toLowerCase(), p]));
-          const merged = processedDb.map((dbQ) => {
-            const localQ = prevMap.get(dbQ.id.toLowerCase());
-            if (localQ && localQ.updatedAt && dbQ.updatedAt) {
-              const localTime = new Date(localQ.updatedAt).getTime();
-              const dbTime = new Date(dbQ.updatedAt).getTime();
-              if (localTime > dbTime) {
-                return localQ;
-              }
-            }
-            return dbQ;
-          });
-          const sorted = sortQuotationsByNumber(merged);
-          storage.setWorkspaceQuotations(targetWs, sorted);
-          return sorted;
+        // Take a one-time pre-migration localStorage backup before merging DB data
+        storage.ensurePreMigrationBackup();
+
+        // Merge authoritative DB with any newer post-Dec-22 local edits/creations (zero data loss)
+        const localWs = storage.getQuotations().filter((q) => matchesWorkspace(q, targetWs));
+        const syncedKeys = storage.getRecoveredSyncKeys('zlgbd_quotes');
+        const { merged, toRecover } = reconcilePostMigrationItems({
+          cloudItems: processedDb,
+          localItems: localWs,
+          deletedIds,
+          syncedKeys,
         });
+        const sorted = sortQuotationsByNumber(merged);
+        storage.setWorkspaceQuotations(targetWs, sorted);
+        setAllQuotations(sorted);
+
+        if (toRecover.length > 0 && !isRecoveringRef.current && !isSavingRef.current) {
+          isRecoveringRef.current = true;
+          (async () => {
+            try {
+              for (const q of toRecover) {
+                const tokenBefore = buildRecoverySyncToken(q);
+                const res = await apiSaveQuotationWithStatus(q);
+                if (res.synced) {
+                  storage.markRecoveredSyncKey('zlgbd_quotes', tokenBefore);
+                  storage.markRecoveredSyncKey('zlgbd_quotes', buildRecoverySyncToken(res.quotation));
+                  storage.saveQuotationLocally(res.quotation, true);
+                  setAllQuotations((curr) => {
+                    const idx = curr.findIndex((item) => item.id === res.quotation.id);
+                    const next = idx >= 0 ? curr.map((item, i) => (i === idx ? res.quotation : item)) : [res.quotation, ...curr];
+                    return sortQuotationsByNumber(next);
+                  });
+                }
+              }
+            } finally {
+              isRecoveringRef.current = false;
+            }
+          })();
+        }
       } else {
         const local = storage.getQuotations();
         const filtered = local.filter((q) => matchesWorkspace(q, targetWs));

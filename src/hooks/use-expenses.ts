@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { StudioExpense, ExpenseCategory } from '@/lib/types';
-import { storage } from '@/lib/storage';
+import { storage, reconcilePostMigrationItems, buildRecoverySyncToken } from '@/lib/storage';
 import { apiFetchExpenses, apiSaveExpenseWithStatus, apiDeleteExpenseWithStatus, clearApiClientCaches } from '@/lib/api-client';
 import { useAuth } from './use-auth';
 import { generateSecureId } from '@/lib/crypto';
@@ -31,6 +31,7 @@ export function useExpenses() {
   const mutatingCountRef = useRef(0);
   const refreshSeqRef = useRef(0);
   const lastFetchAtRef = useRef(0);
+  const isRecoveringRef = useRef(false);
   const mutationQueueRef = useRef<Promise<unknown>>(Promise.resolve());
 
   // Enqueue expense mutations strictly in sequence so rapid delete/save clicks never race
@@ -67,12 +68,50 @@ export function useExpenses() {
       if (mutatingCountRef.current > 0 || reqSeq !== refreshSeqRef.current) return;
 
       if (Array.isArray(cloud)) {
+        storage.ensurePreMigrationBackup();
         const deletedIds = storage.getDeletedExpenseIds();
         const filteredCloud = deletedIds.size > 0
           ? cloud.filter((e) => !e.id || !deletedIds.has(e.id.trim().toLowerCase()))
           : cloud;
-        storage.setWorkspaceExpenses(activeWorkspace, filteredCloud, true);
-        setExpenses(filteredCloud);
+        const localWs = getWorkspaceLocalExpenses(activeWorkspace);
+        const syncedSaveKeys = storage.getRecoveredSyncKeys('zlgbd_exp_save');
+        const { merged, toRecover } = reconcilePostMigrationItems({
+          cloudItems: filteredCloud,
+          localItems: localWs,
+          deletedIds,
+          syncedKeys: syncedSaveKeys,
+        });
+        storage.setWorkspaceExpenses(activeWorkspace, merged, true);
+        setExpenses(merged);
+
+        const syncedDelKeys = storage.getRecoveredSyncKeys('zlgbd_exp_del');
+        const pendingDeletes = deletedIds.size > 0
+          ? cloud.filter((e) => e.id && deletedIds.has(e.id.trim().toLowerCase()) && !syncedDelKeys.has(e.id.trim().toLowerCase()))
+          : [];
+
+        if ((toRecover.length > 0 || pendingDeletes.length > 0) && !isRecoveringRef.current) {
+          isRecoveringRef.current = true;
+          enqueueMutation(async () => {
+            try {
+              for (const exp of pendingDeletes) {
+                const res = await apiDeleteExpenseWithStatus(exp.id, activeWorkspace);
+                if (res.synced) {
+                  storage.markRecoveredSyncKey('zlgbd_exp_del', exp.id.trim().toLowerCase());
+                }
+              }
+              for (const exp of toRecover) {
+                const tokenBefore = buildRecoverySyncToken(exp);
+                const res = await apiSaveExpenseWithStatus(exp);
+                if (res.synced) {
+                  storage.markRecoveredSyncKey('zlgbd_exp_save', tokenBefore);
+                  storage.markRecoveredSyncKey('zlgbd_exp_save', buildRecoverySyncToken(res.expense));
+                }
+              }
+            } finally {
+              isRecoveringRef.current = false;
+            }
+          });
+        }
       } else {
         setExpenses(getWorkspaceLocalExpenses(activeWorkspace));
       }
