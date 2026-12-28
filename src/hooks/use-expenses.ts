@@ -30,6 +30,7 @@ export function useExpenses() {
   const isInitialMount = useRef(true);
   const mutatingCountRef = useRef(0);
   const refreshSeqRef = useRef(0);
+  const lastFetchAtRef = useRef(0);
   const mutationQueueRef = useRef<Promise<unknown>>(Promise.resolve());
 
   // Enqueue expense mutations strictly in sequence so rapid delete/save clicks never race
@@ -81,6 +82,7 @@ export function useExpenses() {
         setExpenses(getWorkspaceLocalExpenses(activeWorkspace));
       }
     } finally {
+      lastFetchAtRef.current = Date.now();
       isInitialMount.current = false;
       setLoading(false);
     }
@@ -105,23 +107,29 @@ export function useExpenses() {
       refreshExpenses(false);
     };
 
+    const handleFocusRefresh = () => {
+      if (mutatingCountRef.current > 0) return;
+      if (Date.now() - lastFetchAtRef.current < 45000) return;
+      refreshExpenses(true);
+    };
+
     const handleVisibilityChange = () => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'visible' && mutatingCountRef.current === 0) {
-        refreshExpenses(true);
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        handleFocusRefresh();
       }
     };
 
     window.addEventListener('snap_expenses_updated', handleLocalUpdate);
     window.addEventListener('storage', handleStorageEvent);
     window.addEventListener('snap_user_switched', handleUserSwitch);
-    window.addEventListener('focus', handleLocalUpdate);
+    window.addEventListener('focus', handleFocusRefresh);
     document.addEventListener('visibilitychange', handleVisibilityChange);
 
     return () => {
       window.removeEventListener('snap_expenses_updated', handleLocalUpdate);
       window.removeEventListener('storage', handleStorageEvent);
       window.removeEventListener('snap_user_switched', handleUserSwitch);
-      window.removeEventListener('focus', handleLocalUpdate);
+      window.removeEventListener('focus', handleFocusRefresh);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
   }, [refreshExpenses]);

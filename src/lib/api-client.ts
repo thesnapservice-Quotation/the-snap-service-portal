@@ -63,13 +63,19 @@ export async function apiFetchQuotations(workspaceId?: string): Promise<Quotatio
   return null;
 }
 
-export async function apiFetchQuotationById(id: string): Promise<Quotation | null> {
-  if (!id) return null;
+export interface QuotationLookupResult {
+  quotation: Quotation | null;
+  notFound: boolean;
+  dbOffline: boolean;
+}
+
+export async function apiFetchQuotationByIdWithStatus(id: string): Promise<QuotationLookupResult> {
+  if (!id) return { quotation: null, notFound: true, dbOffline: false };
   try {
     const timestamp = Date.now();
     const url = `/api/quotations/${encodeURIComponent(id)}?_t=${timestamp}`;
 
-    const res = await fetch(url, {
+    const res = await clientFetchWithTimeout(url, {
       cache: 'no-store',
       headers: {
         'Content-Type': 'application/json',
@@ -81,13 +87,23 @@ export async function apiFetchQuotationById(id: string): Promise<Quotation | nul
       quotationsCacheMap.clear();
       const data = await res.json();
       if (data && data.quotation) {
-        return data.quotation;
+        return { quotation: data.quotation as Quotation, notFound: false, dbOffline: false };
       }
+      return { quotation: null, notFound: true, dbOffline: false };
     }
+    if (res.status === 404 || res.status === 400) {
+      return { quotation: null, notFound: true, dbOffline: false };
+    }
+    return { quotation: null, notFound: false, dbOffline: true };
   } catch (e) {
     console.error('API Fetch Quotation By ID Error:', e);
+    return { quotation: null, notFound: false, dbOffline: true };
   }
-  return null;
+}
+
+export async function apiFetchQuotationById(id: string): Promise<Quotation | null> {
+  const res = await apiFetchQuotationByIdWithStatus(id);
+  return res.quotation;
 }
 
 export async function apiFetchPublicQuotationWithStatus(
@@ -180,36 +196,52 @@ export async function apiDeleteQuotation(id: string): Promise<boolean> {
 
 import { AppSettings } from './types';
 
+const settingsCacheMap = new Map<string, { etag: string | null; data: AppSettings; timestamp: number }>();
+const SETTINGS_SERVICES_CLIENT_TTL_MS = 60000;
+
 export async function apiFetchSettings(workspaceId?: string): Promise<AppSettings | null> {
+  const cacheKey = workspaceId || '__default__';
+  const entry = settingsCacheMap.get(cacheKey);
+  if (entry && Date.now() - entry.timestamp < SETTINGS_SERVICES_CLIENT_TTL_MS) {
+    return entry.data;
+  }
   try {
     const timestamp = Date.now();
     const url = workspaceId
       ? `/api/settings?workspaceId=${encodeURIComponent(workspaceId)}&_t=${timestamp}`
       : `/api/settings?_t=${timestamp}`;
-    const res = await fetch(url, {
-      cache: 'no-store',
-      headers: {
-        'Content-Type': 'application/json',
-        'Cache-Control': 'no-cache',
-        'Pragma': 'no-cache',
-      },
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+    };
+    if (entry?.etag) {
+      headers['If-None-Match'] = entry.etag;
+    }
+    const res = await clientFetchWithTimeout(url, {
+      cache: 'no-cache',
+      headers,
     });
+    if (res.status === 304 && entry) {
+      entry.timestamp = Date.now();
+      return entry.data;
+    }
     if (res.ok) {
+      const etag = res.headers.get('ETag');
       const data = await res.json();
       if (data && data.bank) {
+        settingsCacheMap.set(cacheKey, { etag, data: data as AppSettings, timestamp: Date.now() });
         return data as AppSettings;
       }
     }
   } catch (e) {
     console.error('API Fetch Settings Error:', e);
   }
-  return null;
+  return entry?.data || null;
 }
 
 export async function apiSaveSettings(settings: AppSettings, workspaceId?: string): Promise<AppSettings> {
   try {
     const url = workspaceId ? `/api/settings?workspaceId=${encodeURIComponent(workspaceId)}` : '/api/settings';
-    const res = await fetch(url, {
+    const res = await clientFetchWithTimeout(url, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -218,6 +250,7 @@ export async function apiSaveSettings(settings: AppSettings, workspaceId?: strin
       body: JSON.stringify({ settings, workspaceId }),
     });
     if (res.ok) {
+      settingsCacheMap.clear();
       const data = await res.json();
       return data;
     }
@@ -229,36 +262,51 @@ export async function apiSaveSettings(settings: AppSettings, workspaceId?: strin
 
 import { Service } from './types';
 
+const servicesCacheMap = new Map<string, { etag: string | null; data: Service[]; timestamp: number }>();
+
 export async function apiFetchServices(workspaceId?: string): Promise<Service[]> {
+  const cacheKey = workspaceId || '__default__';
+  const entry = servicesCacheMap.get(cacheKey);
+  if (entry && Date.now() - entry.timestamp < SETTINGS_SERVICES_CLIENT_TTL_MS) {
+    return entry.data;
+  }
   try {
     const timestamp = Date.now();
     const url = workspaceId
       ? `/api/services?workspaceId=${encodeURIComponent(workspaceId)}&_t=${timestamp}`
       : `/api/services?_t=${timestamp}`;
-    const res = await fetch(url, {
-      cache: 'no-store',
-      headers: {
-        'Content-Type': 'application/json',
-        'Cache-Control': 'no-cache',
-        'Pragma': 'no-cache',
-      },
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+    };
+    if (entry?.etag) {
+      headers['If-None-Match'] = entry.etag;
+    }
+    const res = await clientFetchWithTimeout(url, {
+      cache: 'no-cache',
+      headers,
     });
+    if (res.status === 304 && entry) {
+      entry.timestamp = Date.now();
+      return entry.data;
+    }
     if (res.ok) {
+      const etag = res.headers.get('ETag');
       const data = await res.json();
       if (Array.isArray(data)) {
+        servicesCacheMap.set(cacheKey, { etag, data: data as Service[], timestamp: Date.now() });
         return data as Service[];
       }
     }
   } catch (e) {
     console.error('API Fetch Services Error:', e);
   }
-  return [];
+  return entry?.data || [];
 }
 
 export async function apiSaveServices(services: Service[], workspaceId?: string): Promise<Service[]> {
   try {
     const url = workspaceId ? `/api/services?workspaceId=${encodeURIComponent(workspaceId)}` : '/api/services';
-    const res = await fetch(url, {
+    const res = await clientFetchWithTimeout(url, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -267,6 +315,7 @@ export async function apiSaveServices(services: Service[], workspaceId?: string)
       body: JSON.stringify({ services, workspaceId }),
     });
     if (res.ok) {
+      servicesCacheMap.clear();
       const data = await res.json();
       return data;
     }
@@ -499,6 +548,8 @@ export function clearApiClientCaches(): void {
   quotationsCacheMap.clear();
   tasksCacheMap.clear();
   expensesCacheMap.clear();
+  settingsCacheMap.clear();
+  servicesCacheMap.clear();
 }
 
 export async function apiDeleteExpenseWithStatus(id: string, workspaceId?: string): Promise<{ synced: boolean; expenses: StudioExpense[] | null }> {

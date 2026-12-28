@@ -4,7 +4,7 @@ import React, { useState, useEffect, Suspense } from 'react';
 import { useParams, useSearchParams } from 'next/navigation';
 import { Quotation, AppSettings, PaymentTransaction, QuotationVariation } from '@/lib/types';
 import { storage } from '@/lib/storage';
-import { apiFetchQuotationById, apiFetchPublicQuotationWithStatus, apiSaveQuotation, apiFetchSettings } from '@/lib/api-client';
+import { apiFetchQuotationByIdWithStatus, apiFetchPublicQuotationWithStatus, apiSaveQuotation, apiFetchSettings } from '@/lib/api-client';
 import { decompactQuotationData, decodeQuotationData, formatCurrency, formatWhatsAppPhone, getQuotationSecurityPin, calculatePaymentMilestones, normalizePaymentSchedule, getTodayDateString, isQuotationExpired, mergeVariationIntoQuotation, formatQuotationEventsDateRange } from '@/lib/utils';
 import { generateSecureId } from '@/lib/crypto';
 import { QuotationPreview } from '@/components/quotation/quotation-preview';
@@ -77,7 +77,9 @@ function ShortClientPortalContent() {
         q = res.quotation;
         serverOffline = res.dbOffline;
       } else if (quoteKey) {
-        q = await apiFetchQuotationById(quoteKey);
+        const res = await apiFetchQuotationByIdWithStatus(quoteKey);
+        q = res.quotation;
+        serverOffline = res.dbOffline;
         if (q && expectedPin) {
           const candidatePin = (q.securityPin || '').trim();
           const fallbackPin = getQuotationSecurityPin(q);

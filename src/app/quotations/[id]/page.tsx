@@ -4,13 +4,13 @@ import React, { useState, useEffect } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import { Quotation, AppSettings } from '@/lib/types';
 import { storage } from '@/lib/storage';
-import { apiFetchQuotationById, apiFetchSettings, apiSaveQuotation } from '@/lib/api-client';
+import { apiFetchQuotationByIdWithStatus, apiFetchSettings, apiSaveQuotation } from '@/lib/api-client';
 import { useSettings } from '@/hooks/use-settings';
 import { QuotationPreview } from '@/components/quotation/quotation-preview';
 import { QuotationActions } from '@/components/quotation/quotation-actions';
 import { PaymentLedgerModal } from '@/components/quotation/payment-ledger-modal';
 import { formatCurrency } from '@/lib/utils';
-import { ArrowLeft, Edit3, Sparkles, Receipt, Trash2, RotateCcw } from 'lucide-react';
+import { ArrowLeft, Edit3, Sparkles, Receipt, Trash2, RotateCcw, WifiOff, RefreshCw } from 'lucide-react';
 import Link from 'next/link';
 
 export default function QuotationDetailPage() {
@@ -20,33 +20,92 @@ export default function QuotationDetailPage() {
 
   const [quotation, setQuotation] = useState<Quotation | null>(null);
   const [loading, setLoading] = useState(true);
+  const [dbUnavailable, setDbUnavailable] = useState(false);
+  const [retryCount, setRetryCount] = useState(0);
   const [showLedgerModal, setShowLedgerModal] = useState(false);
   const { settings: defaultSettings } = useSettings();
   const [quotationSettings, setQuotationSettings] = useState<AppSettings>(defaultSettings);
 
   useEffect(() => {
-    if (id) {
-      apiFetchQuotationById(id).then((fromDb) => {
-        setQuotation(fromDb);
-        if (fromDb) {
-          const qWs = fromDb.workspaceId || (fromDb.userId === 'user-super-admin' ? 'ws_user-super-admin' : `ws_${fromDb.userId}`);
-          const local = storage.getSettings(qWs);
-          setQuotationSettings(local);
-          apiFetchSettings(qWs).then((cloud) => {
-            if (cloud && cloud.bank) {
-              setQuotationSettings(cloud);
-            }
-          });
-        }
-        setLoading(false);
-      });
+    if (!id) return;
+    let isMounted = true;
+    const localCached = storage.getQuotationById(id);
+    if (localCached) {
+      setQuotation(localCached);
+      const localWs = localCached.workspaceId || (localCached.userId === 'user-super-admin' ? 'ws_user-super-admin' : `ws_${localCached.userId}`);
+      setQuotationSettings(storage.getSettings(localWs));
+      setLoading(false);
+    } else {
+      setLoading(true);
     }
-  }, [id]);
+
+    apiFetchQuotationByIdWithStatus(id).then((res) => {
+      if (!isMounted) return;
+      if (res.quotation) {
+        setQuotation(res.quotation);
+        setDbUnavailable(false);
+        storage.saveQuotationLocally(res.quotation);
+        const qWs = res.quotation.workspaceId || (res.quotation.userId === 'user-super-admin' ? 'ws_user-super-admin' : `ws_${res.quotation.userId}`);
+        const local = storage.getSettings(qWs);
+        setQuotationSettings(local);
+        apiFetchSettings(qWs).then((cloud) => {
+          if (isMounted && cloud && cloud.bank) {
+            setQuotationSettings(cloud);
+          }
+        });
+      } else if (res.dbOffline) {
+        setDbUnavailable(true);
+        if (!localCached) {
+          setQuotation(null);
+        }
+      } else if (res.notFound) {
+        setDbUnavailable(false);
+        setQuotation(null);
+      }
+      setLoading(false);
+    });
+
+    return () => {
+      isMounted = false;
+    };
+  }, [id, retryCount]);
 
   if (loading) {
     return (
       <div className="text-center py-16 space-y-4">
         <p className="text-xs text-slate-400 font-medium animate-pulse">Loading quotation from database...</p>
+      </div>
+    );
+  }
+
+  if (!quotation && dbUnavailable) {
+    return (
+      <div className="text-center py-16 space-y-4 max-w-md mx-auto">
+        <div className="w-12 h-12 rounded-2xl bg-amber-100 text-amber-700 flex items-center justify-center mx-auto">
+          <WifiOff className="w-6 h-6" />
+        </div>
+        <h2 className="text-lg font-serif font-bold text-[#0D4F4F]">Cloud Database Temporarily Unavailable</h2>
+        <p className="text-xs text-slate-500 leading-relaxed">
+          We could not reach the studio database right now (connection issue or quota restriction), and no cached copy was found in this browser.
+        </p>
+        <div className="flex items-center justify-center gap-3 pt-2">
+          <button
+            type="button"
+            onClick={() => {
+              setDbUnavailable(false);
+              setRetryCount((c) => c + 1);
+            }}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#0D4F4F] text-[#D4AF37] text-xs font-bold cursor-pointer hover:bg-[#093A3A]"
+          >
+            <RefreshCw className="w-4 h-4" /> Retry
+          </button>
+          <Link
+            href="/quotations"
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-slate-100 text-slate-700 text-xs font-bold hover:bg-slate-200"
+          >
+            <ArrowLeft className="w-4 h-4" /> Back to Quotations List
+          </Link>
+        </div>
       </div>
     );
   }
@@ -73,9 +132,12 @@ export default function QuotationDetailPage() {
     apiSaveQuotation(updated).catch(() => {});
   };
 
-  const handleDuplicate = () => {
+  const handleDuplicate = async () => {
     const dup = storage.duplicateQuotation(quotation.id);
     if (dup) {
+      try {
+        await apiSaveQuotation(dup);
+      } catch {}
       router.push(`/quotations/${dup.id}`);
     }
   };
@@ -129,6 +191,30 @@ export default function QuotationDetailPage() {
 
   return (
     <div className="space-y-6 max-w-5xl mx-auto pb-12">
+      {/* Database Offline Fallback Banner */}
+      {dbUnavailable && (
+        <div className="no-print bg-amber-50 border-2 border-amber-300 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3 text-amber-950 shadow-sm">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-full bg-amber-200 flex items-center justify-center shrink-0 text-amber-800">
+              <WifiOff className="w-5 h-5" />
+            </div>
+            <div>
+              <p className="font-bold text-sm text-amber-950">Offline Preview — Cloud Sync Unavailable</p>
+              <p className="text-amber-800 text-xs mt-0.5">
+                Showing cached quotation from this browser because live database access is currently restricted or unreachable.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setRetryCount((c) => c + 1)}
+            className="px-4 py-2 bg-[#0D4F4F] hover:bg-[#093A3A] text-[#D4AF37] rounded-xl font-bold text-xs flex items-center gap-1.5 transition-colors shadow-xs cursor-pointer"
+          >
+            <RefreshCw className="w-4 h-4" /> Retry Live Sync
+          </button>
+        </div>
+      )}
+
       {/* Trash Warning Banner */}
       {isQuotationInTrash && (
         <div className="bg-rose-50 border-2 border-rose-300 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3 text-rose-900 shadow-sm animate-in fade-in">

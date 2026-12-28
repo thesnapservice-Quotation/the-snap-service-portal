@@ -83,6 +83,7 @@ export function useTasks() {
   );
 
   const isInitialMount = useRef(true);
+  const lastSyncAtRef = useRef(0);
   const [loading, setLoading] = useState(true);
   const [tasks, setTasks] = useState<TaskItem[]>(() => {
     const local = storage.getTasks();
@@ -113,6 +114,7 @@ export function useTasks() {
         setTasks(local.filter(isTaskAccessible));
       }
     } finally {
+      lastSyncAtRef.current = Date.now();
       isInitialMount.current = false;
       setLoading(false);
     }
@@ -121,12 +123,12 @@ export function useTasks() {
   useEffect(() => {
     syncTasks(false);
 
-    // Safe visibility-aware sync: Only refresh when tab is visible
+    // Safe visibility-aware sync: Refresh every 3 minutes when tab is visible
     const interval = setInterval(() => {
       if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
         syncTasks(true);
       }
-    }, 30000);
+    }, 180000);
 
     const handleStorage = () => {
       const all = storage.getTasks();
@@ -138,7 +140,11 @@ export function useTasks() {
       syncTasks(true);
     };
 
-    const handleFocus = () => syncTasks(true);
+    const handleFocus = () => {
+      if (Date.now() - lastSyncAtRef.current >= 45000) {
+        syncTasks(true);
+      }
+    };
 
     window.addEventListener('snap_tasks_updated', handleStorage);
     window.addEventListener('storage', handleStorage);

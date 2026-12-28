@@ -27,6 +27,7 @@ function matchesWorkspace(q: Quotation, targetWs: string): boolean {
 export function useQuotations() {
   const isInitialMount = useRef(true);
   const isSavingRef = useRef(false);
+  const lastFetchAtRef = useRef(0);
   const [loading, setLoading] = useState(true);
   const [allQuotations, setAllQuotations] = useState<Quotation[]>(() => {
     if (typeof window === 'undefined') return [];
@@ -136,6 +137,7 @@ export function useQuotations() {
       const filtered = local.filter((q) => matchesWorkspace(q, targetWs));
       setAllQuotations(sortQuotationsByNumber(filtered));
     } finally {
+      lastFetchAtRef.current = Date.now();
       isInitialMount.current = false;
       setLoading(false);
     }
@@ -163,16 +165,21 @@ export function useQuotations() {
       refreshQuotations(false);
     };
 
-    // Safe visibility-aware sync: Only refresh when tab is visible
+    // Safe visibility-aware sync: Refresh every 3 minutes when tab is visible
     const interval = setInterval(() => {
       if (typeof document !== 'undefined' && document.visibilityState === 'visible' && !isSavingRef.current) {
         refreshQuotations(true);
       }
-    }, 30000);
+    }, 180000);
+
+    const handleFocusRefresh = () => {
+      if (Date.now() - lastFetchAtRef.current < 45000) return;
+      handleUpdate();
+    };
 
     const handleVisibilityChange = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
-        handleUpdate();
+        handleFocusRefresh();
       }
     };
 
@@ -180,7 +187,7 @@ export function useQuotations() {
       window.addEventListener('storage', handleUpdate);
       window.addEventListener('snap_quotation_updated', handleUpdate);
       window.addEventListener('snap_user_switched', handleUserSwitch);
-      window.addEventListener('focus', handleUpdate);
+      window.addEventListener('focus', handleFocusRefresh);
       document.addEventListener('visibilitychange', handleVisibilityChange);
     }
 
@@ -190,7 +197,7 @@ export function useQuotations() {
         window.removeEventListener('storage', handleUpdate);
         window.removeEventListener('snap_quotation_updated', handleUpdate);
         window.removeEventListener('snap_user_switched', handleUserSwitch);
-        window.removeEventListener('focus', handleUpdate);
+        window.removeEventListener('focus', handleFocusRefresh);
         document.removeEventListener('visibilitychange', handleVisibilityChange);
       }
     };

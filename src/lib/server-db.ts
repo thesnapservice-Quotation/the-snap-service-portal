@@ -59,19 +59,19 @@ interface MemoryCacheEntry<T> {
 }
 
 let quotationsCache: MemoryCacheEntry<Quotation[]> | null = null;
-const QUOTATIONS_TTL_MS = 25000; // 25s TTL
+const QUOTATIONS_TTL_MS = 60000; // 60s TTL (invalidated immediately on writes)
 
 let tasksCache: MemoryCacheEntry<TaskItem[]> | null = null;
-const TASKS_TTL_MS = 25000;
+const TASKS_TTL_MS = 60000;
 
 let devicesCache: MemoryCacheEntry<DeviceSubscription[]> | null = null;
-const DEVICES_TTL_MS = 60000; // 60s TTL
+const DEVICES_TTL_MS = 120000; // 120s TTL
 
 const expensesCacheMap = new Map<string, MemoryCacheEntry<StudioExpense[]>>();
-const EXPENSES_TTL_MS = 25000;
+const EXPENSES_TTL_MS = 60000;
 
 let usersCacheTimestamp = 0;
-const USERS_TTL_MS = 60000;
+const USERS_TTL_MS = 120000;
 
 export function computeQuotationListEtag(list: Quotation[]): string {
   if (!list || list.length === 0) return '"q_empty"';
